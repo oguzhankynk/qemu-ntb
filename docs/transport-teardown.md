@@ -23,6 +23,7 @@ The tests run on two guests, a (10.99.0.1) and b (10.99.0.2), with
 | `t3-unbind-under-load` | patches 10, 15 | b floods a with small UDP datagrams (`tests/tools/udpflood`) and unbinds `ntb_transport` after a random 0.3-3.2 s; repeated, stops at the first kernel report, logs memory per round | `rounds=50`, `procs=100`, `bytes=100`, `dma=1` |
 | `t4-churn` | patches 04-11, 15 | both sides load at random times and b unloads and reloads under traffic; every round must end with the carrier up and a working ping | `rounds=50`, `dma=1` |
 | `t5-linkup-race` | not in the series (see below) | a loads `ntb_transport`, b loads it 0 to `maxdelay` ms later; the link must come up within 10 s. `hog=N` runs N CPU-bound loops on a while it loads | `rounds=100`, `maxdelay=30`, `hog=0`, `ktrace=0` |
+| `t6-after-perf` | not in the series (see below) | each round both sides run `ntb_perf` and remove it, then load `ntb_transport`; the link must come up within 30 s and ping must work. Checks that link setup does not start from scratchpad values another client left | `rounds=20` |
 
 `dma=1` loads `ntb_transport` with `use_dma=1` (the default is the CPU copy
 path) and checks each round that the queue uses DMA channels in both
@@ -128,6 +129,17 @@ whether the cleanup ran after the link-up event on a:
 |---|---|---|---|
 | the series | 30 | 10 | 0 (the 10 window rounds were the only failures) |
 | with the RFC "NTB: ntb_transport: Lost link-up after a late link cleanup" | 100 | 100 | 100 |
+
+### Scratchpads left by another client (t6)
+
+`ntb_transport` reads the link information the peer writes into its
+scratchpads. Another NTB client such as `ntb_perf` leaves its own values
+there, and a fix for the lost link-up must not let link setup start from
+them. t6 runs `ntb_perf` on both sides before each load of
+`ntb_transport`. It is a regression check: on this device `ntb_perf`'s
+values do not land in the register that gates the setup (`VERSION`), and
+the device has no MSI, so it passes with and without a scratchpad clear at
+probe.
 
 ## Failure reports (without the series)
 

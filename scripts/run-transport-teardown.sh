@@ -5,9 +5,9 @@
 # docs/transport-teardown.md.
 # Usage: scripts/run-transport-teardown.sh <test> [name=value ...]
 #   <test>: t1-debugfs-rebind, t2-mw-freed, t3-unbind-under-load, t4-churn,
-#   t5-linkup-race
+#   t5-linkup-race, t6-after-perf
 #   name=value: rounds=N (t3, t4), procs=N, bytes=N (t3), variant=3a|3b (t2),
-#   maxdelay=MS, hog=N, ktrace=1 (t5),
+#   rounds=N (t6), maxdelay=MS, hog=N, ktrace=1 (t5),
 #   dma=1 (t3, t4: ntb_transport use_dma=1, with a check that the queue uses
 #   DMA; t3 then sends 1400-byte datagrams unless bytes= is given)
 # Environment: KERNEL, INITRD (the kernel under test; default: the qemu-ntb

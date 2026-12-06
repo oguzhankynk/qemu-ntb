@@ -2,8 +2,7 @@ diff --git a/drivers/ntb/ntb_transport.c b/drivers/ntb/ntb_transport.c
 index 3cf2d778b..d6021d07f 100644
 --- a/drivers/ntb/ntb_transport.c
 +++ b/drivers/ntb/ntb_transport.c
-@@ -1315,4 +1315,16 @@ static int ntb_transport_init_queue(struct ntb_transport_ctx *nt,
- }
+@@ -1316,2 +1316,14 @@ static int ntb_transport_init_queue(struct ntb_transport_ctx *nt,
  
 +/* TEST ONLY: delay the link cleanup work to force its order against link_work */
 +static unsigned int test_cleanup_delay_ms;
@@ -18,11 +17,8 @@ index 3cf2d778b..d6021d07f 100644
 +}
 +
  static int ntb_transport_probe(struct ntb_client *self, struct ntb_dev *ndev)
- {
-@@ -1444,5 +1456,5 @@ static int ntb_transport_probe(struct ntb_client *self, struct ntb_dev *ndev)
- 	mutex_init(&nt->link_event_lock);
+@@ -1445,3 +1457,3 @@ static int ntb_transport_probe(struct ntb_client *self, struct ntb_dev *ndev)
  	INIT_DELAYED_WORK(&nt->link_work, ntb_transport_link_work);
 -	INIT_WORK(&nt->link_cleanup, ntb_transport_link_cleanup_work);
 +	INIT_WORK(&nt->link_cleanup, test_delayed_link_cleanup_work);
  
- 	rc = ntb_set_ctx(ndev, nt, &ntb_transport_ops);
