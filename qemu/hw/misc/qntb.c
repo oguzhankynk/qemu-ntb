@@ -337,6 +337,20 @@ struct QntbState {
     uint32_t peer_accept;
     bool peer_fast;             /* the peer maps what we grant */
     QEMUTimer *link_timer;
+    /*
+     * Test knobs for harsher link timing (all off by default):
+     * link-dwell-ms: hold-off after a link drop (SPEC §6.1 says 100).
+     * event-lag-ms: raise link events this much later; LINK_STATUS
+     *   changes at once (interrupt latency).
+     * state-lag-ms: apply the peer's enable state this much later (the two
+     *   ends disagree on the link for that long).
+     */
+    uint32_t link_dwell_ms, event_lag_ms, state_lag_ms;
+    bool drop_link_down;    /* never raise LINK_DOWN (a missed down) */
+    QEMUTimer *evt_lag_timer, *state_lag_timer;
+    uint32_t evt_lag_bits;
+    struct { bool enable; int64_t due; } sq[64];
+    unsigned sq_head, sq_tail;
 
     /* fast MW path (see the top of the file) */
     bool fast_local;            /* we map what the peer grants */
@@ -1353,8 +1367,8 @@ static void qntb_update_link(QntbState *s)
     int64_t now = qntb_now_ms();
 
     if (want && !s->up && s->down_since_ms &&
-        now - s->down_since_ms < QNTB_LINK_DWELL_MS) {
-        timer_mod(s->link_timer, s->down_since_ms + QNTB_LINK_DWELL_MS);
+        now - s->down_since_ms < s->link_dwell_ms) {
+        timer_mod(s->link_timer, s->down_since_ms + s->link_dwell_ms);
         return;
     }
     if (want == s->up) {
@@ -1366,6 +1380,16 @@ static void qntb_update_link(QntbState *s)
         s->down_since_ms = now;
     }
     qntb_fast_apply_all(s);         /* SPEC §7.4: no direct stores while down */
+    if (!want && s->drop_link_down) {
+        return;
+    }
+    if (s->event_lag_ms) {
+        s->evt_lag_bits |= want ? QNTB_EVT_LINK_UP : QNTB_EVT_LINK_DOWN;
+        if (!timer_pending(s->evt_lag_timer)) {
+            timer_mod(s->evt_lag_timer, now + s->event_lag_ms);
+        }
+        return;
+    }
     qntb_raise_event(s, want ? QNTB_EVT_LINK_UP : QNTB_EVT_LINK_DOWN);
 }
 
@@ -1375,6 +1399,45 @@ static void qntb_link_timer(void *opaque)
 
     qemu_mutex_lock(&s->lock);
     qntb_update_link(s);
+    qemu_mutex_unlock(&s->lock);
+}
+
+static void qntb_evt_lag_timer(void *opaque)
+{
+    QntbState *s = opaque;
+
+    qemu_mutex_lock(&s->lock);
+    if (s->evt_lag_bits) {
+        qntb_raise_event(s, s->evt_lag_bits);
+        s->evt_lag_bits = 0;
+    }
+    qemu_mutex_unlock(&s->lock);
+}
+
+/* Under lock: apply the queued peer states that are due. */
+static void qntb_state_lag_run(QntbState *s)
+{
+    int64_t now = qntb_now_ms();
+
+    while (s->sq_head != s->sq_tail) {
+        unsigned i = s->sq_head % ARRAY_SIZE(s->sq);
+
+        if (s->sq[i].due > now) {
+            timer_mod(s->state_lag_timer, s->sq[i].due);
+            return;
+        }
+        s->peer_enable = s->sq[i].enable;
+        s->sq_head++;
+        qntb_update_link(s);
+    }
+}
+
+static void qntb_state_lag_timer(void *opaque)
+{
+    QntbState *s = opaque;
+
+    qemu_mutex_lock(&s->lock);
+    qntb_state_lag_run(s);
     qemu_mutex_unlock(&s->lock);
 }
 
@@ -1473,6 +1536,7 @@ static void qntb_reply(QntbState *s, uint32_t id, uint32_t code,
 static void qntb_peer_lost(QntbState *s)
 {
     s->got_hello = s->got_ack = s->present = false;
+    s->sq_head = s->sq_tail;        /* queued peer states die with the peer */
     s->cfg_mismatch = false;
     s->peer_enable = false;
     s->peer_fast = false;
@@ -1630,6 +1694,17 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
             QntbStateMsg st;
 
             memcpy(&st, m->data, sizeof(st));
+            if (s->state_lag_ms &&
+                s->sq_tail - s->sq_head < ARRAY_SIZE(s->sq)) {
+                unsigned i = s->sq_tail++ % ARRAY_SIZE(s->sq);
+
+                /* only the enable state lags; accept is for fast MWs */
+                s->peer_accept = st.accept;
+                s->sq[i].enable = st.enable;
+                s->sq[i].due = qntb_now_ms() + s->state_lag_ms;
+                qntb_state_lag_run(s);
+                break;
+            }
             s->peer_enable = st.enable;
             s->peer_accept = st.accept;
             qntb_update_link(s);
@@ -3059,6 +3134,9 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     s->irq_bh = qemu_bh_new_guarded(qntb_irq_bh, s,
                                     &DEVICE(s)->mem_reentrancy_guard);
     s->link_timer = timer_new_ms(QEMU_CLOCK_REALTIME, qntb_link_timer, s);
+    s->evt_lag_timer = timer_new_ms(QEMU_CLOCK_REALTIME, qntb_evt_lag_timer, s);
+    s->state_lag_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                      qntb_state_lag_timer, s);
     s->fast_bh = qemu_bh_new_guarded(qntb_fast_bh, s,
                                      &DEVICE(s)->mem_reentrancy_guard);
 
@@ -3097,6 +3175,8 @@ static void qntb_exit(PCIDevice *pd)
         unlink(s->sock_path);
     }
     timer_free(s->link_timer);
+    timer_free(s->evt_lag_timer);
+    timer_free(s->state_lag_timer);
     qemu_bh_delete(s->irq_bh);
     qemu_bh_delete(s->fast_bh);
     qntb_fast_exit(s);
@@ -3128,6 +3208,11 @@ static const Property qntb_properties[] = {
     DEFINE_PROP_UINT32("dma-channels", QntbState, dma_channels, 4),
     DEFINE_PROP_BOOL("msi-fwd", QntbState, msi_fwd, true),
     DEFINE_PROP_BOOL("fast-mw", QntbState, fast_mw, false),
+    DEFINE_PROP_UINT32("link-dwell-ms", QntbState, link_dwell_ms,
+                       QNTB_LINK_DWELL_MS),
+    DEFINE_PROP_UINT32("event-lag-ms", QntbState, event_lag_ms, 0),
+    DEFINE_PROP_UINT32("state-lag-ms", QntbState, state_lag_ms, 0),
+    DEFINE_PROP_BOOL("drop-link-down", QntbState, drop_link_down, false),
 };
 
 static void qntb_class_init(ObjectClass *oc, const void *data)
