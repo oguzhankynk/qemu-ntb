@@ -64,7 +64,9 @@ for s in "$SOCK" "${SOCK2:-}" ${SOCKS:-}; do
     [ -n "$s" ] || continue
     if [ "$NTB_IMPL" = qemu ]; then
         case "$(basename "$s")" in a.sock) srv=on ;; *) srv=off ;; esac
-        ARGS+=(-device "qntb,socket=$(dirname "$s")/link.sock,server=$srv,fast-mw=${FAST_MW:-on}${QNTB_OPTS:+,$QNTB_OPTS}")
+        # QNTB_OPTS_A / QNTB_OPTS_B: device properties for one end only
+        per="QNTB_OPTS_${NAME^^}"; per="${!per:-}"
+        ARGS+=(-device "qntb,socket=$(dirname "$s")/link.sock,server=$srv,fast-mw=${FAST_MW:-on}${QNTB_OPTS:+,$QNTB_OPTS}${per:+,$per}")
     else
         ARGS+=(-device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"path\":\"$s\",\"type\":\"unix\"}}")
     fi
