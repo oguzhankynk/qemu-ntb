@@ -348,7 +348,8 @@ struct QntbState {
     uint32_t link_dwell_ms, event_lag_ms, state_lag_ms;
     bool drop_link_down;    /* never raise LINK_DOWN (a missed down) */
     QEMUTimer *evt_lag_timer, *state_lag_timer;
-    uint32_t evt_lag_bits;
+    uint32_t evt_lag_bits;      /* lagged LINK_UP/LINK_DOWN not raised yet */
+    int64_t evt_lag_due[2];     /* when each is due: [0] up, [1] down */
     struct { bool enable; int64_t due; } sq[64];
     unsigned sq_head, sq_tail;
 
@@ -1361,6 +1362,36 @@ static bool qntb_peer_enabled(QntbState *s)
 }
 
 /* Under lock. */
+/*
+ * Under lock: raise the lagged link events that are due and re-arm the
+ * timer for the rest. Each event keeps its own due time, so an event that
+ * arrives while the timer callback waits for the lock is not raised early.
+ */
+static void qntb_evt_lag_run(QntbState *s)
+{
+    static const uint32_t bits[2] = { QNTB_EVT_LINK_UP, QNTB_EVT_LINK_DOWN };
+    int64_t now = qntb_now_ms(), next = INT64_MAX;
+    uint32_t raise = 0;
+
+    for (unsigned i = 0; i < 2; i++) {
+        if (!(s->evt_lag_bits & bits[i])) {
+            continue;
+        }
+        if (s->evt_lag_due[i] <= now) {
+            raise |= bits[i];
+            s->evt_lag_bits &= ~bits[i];
+        } else {
+            next = MIN(next, s->evt_lag_due[i]);
+        }
+    }
+    if (raise) {
+        qntb_raise_event(s, raise);
+    }
+    if (next != INT64_MAX) {
+        timer_mod(s->evt_lag_timer, next);
+    }
+}
+
 static void qntb_update_link(QntbState *s)
 {
     bool want = (s->link_ctrl & QNTB_LINK_ENABLE) && qntb_peer_enabled(s);
@@ -1384,10 +1415,14 @@ static void qntb_update_link(QntbState *s)
         return;
     }
     if (s->event_lag_ms) {
-        s->evt_lag_bits |= want ? QNTB_EVT_LINK_UP : QNTB_EVT_LINK_DOWN;
-        if (!timer_pending(s->evt_lag_timer)) {
-            timer_mod(s->evt_lag_timer, now + s->event_lag_ms);
+        uint32_t bit = want ? QNTB_EVT_LINK_UP : QNTB_EVT_LINK_DOWN;
+
+        /* an event of the same kind already waiting covers this one */
+        if (!(s->evt_lag_bits & bit)) {
+            s->evt_lag_bits |= bit;
+            s->evt_lag_due[want ? 0 : 1] = now + s->event_lag_ms;
         }
+        qntb_evt_lag_run(s);
         return;
     }
     qntb_raise_event(s, want ? QNTB_EVT_LINK_UP : QNTB_EVT_LINK_DOWN);
@@ -1407,10 +1442,7 @@ static void qntb_evt_lag_timer(void *opaque)
     QntbState *s = opaque;
 
     qemu_mutex_lock(&s->lock);
-    if (s->evt_lag_bits) {
-        qntb_raise_event(s, s->evt_lag_bits);
-        s->evt_lag_bits = 0;
-    }
+    qntb_evt_lag_run(s);
     qemu_mutex_unlock(&s->lock);
 }
 
