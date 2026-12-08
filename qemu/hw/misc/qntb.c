@@ -1694,9 +1694,17 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
             QntbStateMsg st;
 
             memcpy(&st, m->data, sizeof(st));
-            if (s->state_lag_ms &&
-                s->sq_tail - s->sq_head < ARRAY_SIZE(s->sq)) {
-                unsigned i = s->sq_tail++ % ARRAY_SIZE(s->sq);
+            if (s->state_lag_ms) {
+                unsigned i;
+
+                /*
+                 * Full queue: drop the oldest state rather than apply this
+                 * one at once, which would let an older state overwrite it.
+                 */
+                if (s->sq_tail - s->sq_head == ARRAY_SIZE(s->sq)) {
+                    s->sq_head++;
+                }
+                i = s->sq_tail++ % ARRAY_SIZE(s->sq);
 
                 /* only the enable state lags; accept is for fast MWs */
                 s->peer_accept = st.accept;
@@ -2444,6 +2452,8 @@ static void qntb_reset_bar0(QntbState *s)
     s->dev_status = 0;
     s->link_ctrl = 0;
     s->event_status = 0;
+    s->evt_lag_bits = 0;            /* a lagged event must not outlive reset */
+    timer_del(s->evt_lag_timer);
     s->event_mask = QNTB_EVT_ALL;
     s->db_status = 0;
     s->db_mask = qntb_db_valid(s);

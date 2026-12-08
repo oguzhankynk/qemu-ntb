@@ -276,7 +276,8 @@ UP = LINK_CTRL.ENABLE (local) ∧ PEER_ENABLED
   `LINK_DOWN` event is set.
 - After `UP` falls from 1 to 0 it does not become 1 again for at least
   100 ms (`SHOULD`). (This avoids a race with the delayed cleanup in Linux
-  `ntb_transport`.)
+  `ntb_transport`. Real hardware gives no such guarantee; the QEMU device's
+  `link-dwell-ms` property sets it, and 0 turns it off for tests.)
 - If the peer disappears (VM stopped, reset, transport lost),
   `PEER_PRESENT = 0` and `UP = 0`.
 
