@@ -3,7 +3,7 @@
 # this checkout: QEMU with qntb, the guest kernel and initramfs, the driver
 # and a kit to build modules for that kernel. Then scripts/demo.sh and the
 # QEMU-device tests run without building anything.
-# Usage: scripts/get-prebuilt.sh [version]          (default: 1.1.0)
+# Usage: scripts/get-prebuilt.sh [version]          (default: 1.2.0)
 #        scripts/get-prebuilt.sh --file <bundle.tar.xz>
 # Needs x86-64 Linux with glibc 2.35 or later, and glib, pixman and slirp
 # (Debian/Ubuntu: libglib2.0-0 libpixman-1-0 libslirp0), curl and xz.
@@ -14,7 +14,7 @@ REPO=oguzhankynk/qemu-ntb
 if [ "${1:-}" = --file ]; then
     F="${2:?bundle file}"
 else
-    VER="${1:-1.1.0}"
+    VER="${1:-1.2.0}"
     NAME="qemu-ntb-$VER-x86_64-linux.tar.xz"
     URL="https://github.com/$REPO/releases/download/v$VER/$NAME"
     mkdir -p "$ROOT/out"

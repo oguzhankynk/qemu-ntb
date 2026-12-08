@@ -157,3 +157,13 @@ or clear the scratchpads while the peer writes them; the link then stays
 down. Found with the qntb device; `t5-linkup-race` on the
 `ntb-transport-teardown` branch reproduces it, and a test-only delay of the
 cleanup work forces the order.
+
+Discussion (2026-12-08): Koichiro Den would prefer a generation number in
+the scratchpad handshake. Dave Jiang proposed another design, one link work
+that handles both link-down and link-up plus a periodic read-back of the
+VERSION scratchpad, posted a proof of concept, and showed that patch 1 of
+the RFC stops a side that missed a link-down from recovering (reproducible
+with the device property `drop-link-down=on` on one end). A v2 waits for the
+maintainers' choice. Dave's link timing properties (`link-dwell-ms`,
+`event-lag-ms`, `state-lag-ms`, `drop-link-down`) are now part of the qntb
+device; see [The QEMU device](qemu-device.md).
