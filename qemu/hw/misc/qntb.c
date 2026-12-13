@@ -1723,17 +1723,15 @@ static bool qntb_msi_forward(QntbState *s, uint64_t addr, const uint8_t *data,
 /* ---- apply thread: messages from the peer -------------------------------- */
 
 /*
- * Replies go out on the peer's current connection, as everything else this
- * end sends. Each connection getting its own apply queue is left for the
- * multi-peer mode; replies would then go out on the connection the request
- * came on.
+ * Replies go out on the connection the request came on; if that one has
+ * ended, the reply is dropped (the waiter fails with it).
  */
-static void qntb_reply(QntbPeer *p, uint32_t id, uint32_t code,
+static void qntb_reply(QntbConn *c, uint32_t id, uint32_t code,
                        const void *data, size_t len)
 {
     QntbResp r = { .id = id, .code = code };
 
-    qntb_send(p, QNTB_MSG_RESP, &r, sizeof(r), data, len);
+    qntb_conn_send(c, QNTB_MSG_RESP, &r, sizeof(r), data, len);
 }
 
 /* Under lock: is @c the peer's current connection (its events count)? */
@@ -1792,7 +1790,7 @@ static void qntb_on_hello(QntbConn *c, const QntbMsg *m)
     p->cfg_mismatch = false;
     c->got_hello = true;
     p->peer_fast = h.flags & QNTB_HELLO_FAST_MW;
-    qntb_send(p, QNTB_MSG_HELLO_ACK, NULL, 0, NULL, 0);
+    qntb_conn_send(c, QNTB_MSG_HELLO_ACK, NULL, 0, NULL, 0);
     qntb_check_present(c);
 }
 
@@ -1819,7 +1817,7 @@ static void qntb_on_mw_wr(QntbPeer *p, const QntbMsg *m)
         code = QNTB_DMA_ERR_MW;     /* not RAM, not an MSI match */
     }
     if (op.id) {
-        qntb_reply(p, op.id, code, NULL, 0);
+        qntb_reply(m->c, op.id, code, NULL, 0);
     }
 }
 
@@ -1836,7 +1834,7 @@ static void qntb_on_mw_rd(QntbPeer *p, const QntbMsg *m)
     }
     memcpy(&op, m->data, sizeof(op));
     if (op.len == 0 || op.len > QNTB_DMA_CHUNK) {
-        qntb_reply(p, op.id, QNTB_DMA_ERR_MW, NULL, 0);
+        qntb_reply(m->c, op.id, QNTB_DMA_ERR_MW, NULL, 0);
         return;
     }
     buf = g_malloc(op.len);
@@ -1848,7 +1846,7 @@ static void qntb_on_mw_rd(QntbPeer *p, const QntbMsg *m)
     if (code != QNTB_OK) {
         memset(buf, 0xff, op.len);      /* dropped reads return all ones */
     }
-    qntb_reply(p, op.id, code, buf, op.len);
+    qntb_reply(m->c, op.id, code, buf, op.len);
 }
 
 static void qntb_on_resp(QntbState *s, const QntbMsg *m)
@@ -1987,7 +1985,7 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
             if (r.idx < s->spads) {
                 v = s->spad[r.idx];
             }
-            qntb_reply(p, r.id, QNTB_OK, &v, sizeof(v));
+            qntb_reply(c, r.id, QNTB_OK, &v, sizeof(v));
         }
         break;
     case QNTB_MSG_SYNC:
@@ -1995,7 +1993,7 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
             QntbCall call;
 
             memcpy(&call, m->data, sizeof(call));
-            qntb_reply(p, call.id, QNTB_OK, NULL, 0);
+            qntb_reply(c, call.id, QNTB_OK, NULL, 0);
         }
         break;
     default:
@@ -2124,7 +2122,7 @@ static bool qntb_rx_fast(QntbState *s, QntbMsg *m)
         QntbCall c;
 
         memcpy(&c, m->data, sizeof(c));
-        qntb_reply(m->c->peer, c.id, QNTB_OK, NULL, 0);
+        qntb_reply(m->c, c.id, QNTB_OK, NULL, 0);
     }
     qntb_msg_free(m);
     return true;
