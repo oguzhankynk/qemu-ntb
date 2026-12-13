@@ -1093,8 +1093,8 @@ static void qntb_fail_waiters(QntbState *s, uint32_t conn)
     qemu_mutex_lock(&s->resp_lock);
     QLIST_FOREACH(w, &s->waiters, next) {
         if (!conn || w->conn == conn) {
-            w->done = true;
             w->code = QNTB_DMA_ERR_LINK;
+            qatomic_set(&w->done, true);    /* the caller may spin on it */
         }
     }
     qemu_cond_broadcast(&s->resp_cond);
@@ -1885,7 +1885,7 @@ static void qntb_on_resp(QntbState *s, const QntbMsg *m)
                     w->code = QNTB_DMA_ERR_LINK;    /* short reply */
                 }
             }
-            w->done = true;
+            qatomic_set(&w->done, true);    /* the caller may spin on it */
             qemu_cond_broadcast(&s->resp_cond);
             break;
         }
