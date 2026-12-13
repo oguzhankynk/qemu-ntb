@@ -711,12 +711,20 @@ static void qntb_peer_drop_locked(QntbPeer *p)
     }
 }
 
-/* Drop connection @c if it is still the current one. Under tx_lock. */
+/*
+ * Drop connection @c, unless it has ended already. The fast windows are
+ * unmapped only if @c is the peer's current connection: they belong to it.
+ * Under tx_lock.
+ */
 static void qntb_conn_drop_locked(QntbConn *c)
 {
-    if (!c->closed) {
-        qntb_peer_drop_locked(c->peer);
+    if (c->closed) {
+        return;
     }
+    if (c->peer && c->peer->conn == c) {
+        qntb_fast_force_off(c->peer, &c->peer->fast_dead);
+    }
+    shutdown(c->fd, SHUT_RDWR);
 }
 
 static void qntb_conn_drop(QntbConn *c)
