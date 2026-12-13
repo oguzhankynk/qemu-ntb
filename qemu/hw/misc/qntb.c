@@ -908,8 +908,9 @@ static bool qntb_writev_full(int fd, struct iovec *iov, int cnt, int pass_fd)
 
 /*
  * Sends whatever is queued on the current connection, up to QNTB_TX_BATCH
- * messages per sendmsg(). The connection stays allocated while the thread
- * holds its send_lock: qntb_detach() takes it before it lets go.
+ * messages per sendmsg(). While it writes, the thread holds a reference
+ * (the connection stays allocated) and send_lock (qntb_detach() takes it
+ * before it closes the fd).
  */
 static void *qntb_tx_thread(void *opaque)
 {
@@ -962,6 +963,7 @@ static void *qntb_tx_thread(void *opaque)
                 break;
             }
         }
+        qntb_conn_ref(c);                   /* c may be detached meanwhile */
         qemu_mutex_lock(&c->send_lock);     /* fd stays open while held */
         qemu_mutex_unlock(&s->tx_lock);
 
@@ -971,6 +973,7 @@ static void *qntb_tx_thread(void *opaque)
         }
         qatomic_set(&c->last_tx_ms, qntb_now_ms());
         qemu_mutex_unlock(&c->send_lock);
+        qntb_conn_put(c);
         for (int i = 0; i < n; i++) {
             qntb_tx_free(batch[i]);
         }
