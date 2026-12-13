@@ -371,10 +371,11 @@ struct QntbPeer {
     bool fast_hold;             /* rx thread blocked: it can't see REVOKE */
 
     /*
-     * The current connection, NULL if none. Changed under s->tx_lock;
-     * readers without it only test it for NULL. conn_num is the number of
-     * the last connection attached and stays after it ends: events of any
-     * other connection are stale.
+     * The connection to send on, NULL if none. Changed under s->tx_lock;
+     * readers without it only test it for NULL. conn_num (under lock) is
+     * the number of the connection whose session is current, set when its
+     * CONNECTED event is applied; it stays after the connection ends.
+     * Messages and events of any other connection are stale.
      */
     QntbConn *conn;
     uint32_t conn_num;
@@ -1752,6 +1753,18 @@ static void qntb_peer_lost(QntbPeer *p)
     qntb_update_link(p);
 }
 
+/*
+ * Under lock: make @c the peer's current connection. Whatever session came
+ * before has ended: its lost processing runs now, before anything of @c is
+ * applied, so a DISCONNECTED of the old connection that is applied later
+ * finds it stale and changes nothing.
+ */
+static void qntb_peer_bind(QntbPeer *p, QntbConn *c)
+{
+    qntb_peer_lost(p);
+    p->conn_num = c->num;
+}
+
 static void qntb_check_present(QntbConn *c)
 {
     QntbPeer *p = c->peer;
@@ -1891,24 +1904,17 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
     }
 
     qemu_mutex_lock(&s->lock);
-    switch (m->type) {
-    case QNTB_EV_CONNECTED:
-    case QNTB_EV_DISCONNECTED:
-    case QNTB_MSG_HELLO:
-    case QNTB_MSG_HELLO_ACK:
-    case QNTB_MSG_STATE:
-        /*
-         * Session events of a connection that has been replaced: the new
-         * one starts with its own CONNECTED, which resets the peer anyway.
-         */
-        if (!qntb_conn_current(c)) {
-            goto out;
-        }
-        break;
+    /*
+     * Everything from a connection that has been replaced is dropped: its
+     * session ended when the new one was bound, and posted data of the old
+     * session would not match the peer's state any more (SPEC §6.4).
+     */
+    if (m->type != QNTB_EV_CONNECTED && !qntb_conn_current(c)) {
+        goto out;
     }
     switch (m->type) {
     case QNTB_EV_CONNECTED:
-        qntb_peer_lost(p);
+        qntb_peer_bind(p, c);
         qntb_send_hello(c);
         break;
     case QNTB_EV_DISCONNECTED:
@@ -2271,7 +2277,6 @@ static QntbConn *qntb_attach(QntbPeer *p, int fd)
     qemu_mutex_init(&c->send_lock);
     c->last_tx_ms = c->last_rx_ms = qntb_now_ms();
     qatomic_set(&p->conn, c);
-    qatomic_set(&p->conn_num, c->num);
     qemu_cond_signal(&s->tx_cond);      /* the tx thread starts keepalives */
     qemu_mutex_unlock(&s->tx_lock);
     qemu_mutex_lock(&s->fast_lock);
