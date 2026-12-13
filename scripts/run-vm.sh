@@ -13,11 +13,14 @@
 #                   QNTB_OPTS adds device properties (e.g. msi-fwd=off).
 #                   FAST_MW=off uses the message path for windows (default
 #                   here: on; the device's own default is off).
+# QEMU_BIN: another QEMU binary (e.g. a build with sanitizers).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NTB_IMPL="${NTB_IMPL:-ntbd}"
-if [ "$NTB_IMPL" = qemu ]; then
+if [ -n "${QEMU_BIN:-}" ]; then
+    QEMU="$QEMU_BIN"
+elif [ "$NTB_IMPL" = qemu ]; then
     QEMU="$ROOT/third_party/install-qntb/bin/qemu-system-x86_64"
 else
     QEMU="$ROOT/third_party/install/bin/qemu-system-x86_64"
