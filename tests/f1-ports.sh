@@ -23,6 +23,7 @@ FAILS=0
 log()  { echo "[$ME] $*"; echo "$*" >> "$RES"; }
 pass() { log "PASS $*"; }
 fail() { log "FAIL $*"; FAILS=$((FAILS + 1)); }
+skip() { log "SKIP $*"; }
 wait_file() { i=0; while [ ! -e "$1" ]; do i=$((i + 1)); [ $i -gt $(($2 * 10)) ] && return 1; sleep 0.1; done; }
 barrier() {
     touch "$SYNC/$ME.$1"
@@ -195,13 +196,16 @@ done
 want=$((0x5e00 + P))
 echo $want > $D/spad0
 [ $(($(cat $D/spad0))) = $want ] && pass "spad0" || fail "spad0: $(cat $D/spad0), want $want"
-# Peer scratchpads (PEER_SEL) and peer doorbells: the driver paths run for
-# every pidx (the device carries them from a later phase on; values unchecked)
+# Peer scratchpads (PEER_SEL) and peer doorbells: the device does not carry
+# them yet in fabric mode, so only the driver paths run; values unchecked
+ok=1
 i=0; while [ $i -lt $NP ]; do
-    echo $want > $D/peer$i/spad0 && cat $D/peer$i/spad0 > /dev/null || fail "peer$i/spad0 access"
+    { echo $want > $D/peer$i/spad0 && cat $D/peer$i/spad0 > /dev/null; } || ok=0
     i=$((i + 1))
 done
-echo "s 0x1" > $D/peer_db && pass "peer spad and peer doorbell writes" || fail "peer_db write"
+echo "s 0x1" > $D/peer_db || ok=0
+[ $ok = 1 ] && skip "peer spad and peer doorbell (device path not there yet; writes accepted)" ||
+    fail "peer spad or peer doorbell access"
 barrier done
 # A disabled local link reports every peer down at once
 echo Y > $D/link
