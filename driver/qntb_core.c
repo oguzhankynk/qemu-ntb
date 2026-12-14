@@ -2,9 +2,9 @@
 /*
  * ntb_hw_qntb: Linux NTB hardware driver for the qntb virtual NTB device.
  *
- * Register model: docs/SPEC.md (v0.3). The DMA engine lives in qntb_dma.c.
- * The device model runs in user space (ntbd), so every value read from the
- * device is validated before use.
+ * Register model: docs/SPEC.md (v0.3; fabric mode 0.4). The DMA engine
+ * lives in qntb_dma.c. The device model runs in user space (ntbd), so every
+ * value read from the device is validated before use.
  */
 #include <linux/bitops.h>
 #include <linux/delay.h>
@@ -350,6 +350,125 @@ static int qntb_peer_spad_write(struct ntb_dev *ntb, int pidx, int sidx, u32 val
 	return 0;
 }
 
+/* ---- fabric mode (multi-port) ----------------------------------------- */
+
+/*
+ * A fabric device owns one port of N. Its peers are the other ports in
+ * ascending order: pidx is the rank of the peer's port. The masks have one
+ * bit per pidx. Memory windows, peer scratchpads and peer doorbells reach
+ * the peers through the same registers; windows are not there yet
+ * (MW_COUNT reads 0), so mw_count() is 0 for every peer.
+ */
+static bool qntb_pidx_valid(struct qntb_dev *q, int pidx)
+{
+	return pidx >= 0 && pidx < q->peer_cnt;
+}
+
+static u64 qntb_fabric_link_is_up(struct ntb_dev *ntb, enum ntb_speed *speed,
+				  enum ntb_width *width)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	/* The device keeps every bit clear while the local link is disabled. */
+	u32 up = READ_ONCE(q->dead) ? 0 : qr(q, QNTB_REG_LINK_UP_MASK);
+	u32 st = 0;
+
+	if (up == ~0U)		/* the device does not answer */
+		up = 0;
+	up &= GENMASK(q->peer_cnt - 1, 0) & ~READ_ONCE(q->force_down);
+	if (up && (speed || width)) {
+		st = qr(q, QNTB_REG_LINK_STATUS);
+		if (st == ~0U)
+			up = 0;
+	}
+	if (!up) {
+		if (speed)
+			*speed = NTB_SPEED_NONE;
+		if (width)
+			*width = NTB_WIDTH_NONE;
+		return 0;
+	}
+	if (speed)
+		*speed = (st & QNTB_LINK_SPEED_MASK) >> QNTB_LINK_SPEED_SHIFT;
+	if (width)
+		*width = (st & QNTB_LINK_WIDTH_MASK) >> QNTB_LINK_WIDTH_SHIFT;
+	return up;
+}
+
+static int qntb_port_number(struct ntb_dev *ntb)
+{
+	return ntb_qdev(ntb)->port;
+}
+
+static int qntb_peer_port_count(struct ntb_dev *ntb)
+{
+	return ntb_qdev(ntb)->peer_cnt;
+}
+
+static int qntb_peer_port_number(struct ntb_dev *ntb, int pidx)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+
+	if (!qntb_pidx_valid(q, pidx))
+		return -EINVAL;
+	return q->peer_port[pidx];
+}
+
+static int qntb_peer_port_idx(struct ntb_dev *ntb, int port)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	int pidx;
+
+	for (pidx = 0; pidx < q->peer_cnt; pidx++)
+		if (q->peer_port[pidx] == port)
+			return pidx;
+	return -EINVAL;
+}
+
+static int qntb_fabric_mw_count(struct ntb_dev *ntb, int pidx)
+{
+	if (!qntb_pidx_valid(ntb_qdev(ntb), pidx))
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * PEER_SEL selects the peer that PEER_SPAD reaches. Select and access under
+ * one lock: callers include hrtimer and hardirq context.
+ */
+static u32 qntb_fabric_peer_spad_read(struct ntb_dev *ntb, int pidx, int sidx)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	unsigned long flags;
+	u32 val;
+
+	if (!qntb_pidx_valid(q, pidx) || sidx < 0 || sidx >= q->spad_count)
+		return ~0U;
+	spin_lock_irqsave(&q->peer_sel_lock, flags);
+	qw(q, QNTB_REG_PEER_SEL, pidx);
+	val = qr(q, QNTB_REG_PEER_SPAD + 4 * sidx);
+	spin_unlock_irqrestore(&q->peer_sel_lock, flags);
+	return val;
+}
+
+static int qntb_fabric_peer_spad_write(struct ntb_dev *ntb, int pidx, int sidx,
+				       u32 val)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	unsigned long flags;
+
+	if (!qntb_pidx_valid(q, pidx) || sidx < 0 || sidx >= q->spad_count)
+		return -EINVAL;
+	if (READ_ONCE(q->dead))
+		return -ENODEV;
+	/* Order earlier write-combined MW writes before the spad (SPEC §13). */
+	wmb();
+	spin_lock_irqsave(&q->peer_sel_lock, flags);
+	qw(q, QNTB_REG_PEER_SEL, pidx);
+	qw(q, QNTB_REG_PEER_SPAD + 4 * sidx, val);
+	spin_unlock_irqrestore(&q->peer_sel_lock, flags);
+	return 0;
+}
+
 static struct device *qntb_get_dma_dev(struct ntb_dev *ntb)
 {
 	return &ntb->pdev->dev;
@@ -383,6 +502,43 @@ static const struct ntb_dev_ops qntb_ops = {
 	.get_dma_dev		= qntb_get_dma_dev,
 };
 
+/*
+ * Fabric mode: port ops, per-peer link, local scratchpads, PEER_SEL for
+ * peer scratchpads. Doorbells are one local register; PEER_DB_SET reaches
+ * every peer whose link is up.
+ */
+static const struct ntb_dev_ops qntb_fabric_ops = {
+	.port_number		= qntb_port_number,
+	.peer_port_count	= qntb_peer_port_count,
+	.peer_port_number	= qntb_peer_port_number,
+	.peer_port_idx		= qntb_peer_port_idx,
+	.link_is_up		= qntb_fabric_link_is_up,
+	.link_enable		= qntb_link_enable,
+	.link_disable		= qntb_link_disable,
+	.mw_count		= qntb_fabric_mw_count,
+	.mw_get_align		= qntb_mw_get_align,
+	.mw_set_trans		= qntb_mw_set_trans,
+	.mw_clear_trans		= qntb_mw_clear_trans,
+	.peer_mw_count		= qntb_peer_mw_count,
+	.peer_mw_get_addr	= qntb_peer_mw_get_addr,
+	.db_valid_mask		= qntb_db_valid_mask,
+	.db_vector_count	= qntb_db_vector_count,
+	.db_vector_mask		= qntb_db_vector_mask,
+	.db_read		= qntb_db_read,
+	.db_clear		= qntb_db_clear,
+	.db_set			= qntb_db_set,
+	.db_read_mask		= qntb_db_read_mask,
+	.db_set_mask		= qntb_db_set_mask,
+	.db_clear_mask		= qntb_db_clear_mask,
+	.peer_db_set		= qntb_peer_db_set,
+	.spad_count		= qntb_spad_count,
+	.spad_read		= qntb_spad_read,
+	.spad_write		= qntb_spad_write,
+	.peer_spad_read		= qntb_fabric_peer_spad_read,
+	.peer_spad_write	= qntb_fabric_peer_spad_write,
+	.get_dma_dev		= qntb_get_dma_dev,
+};
+
 /* ---- interrupts ------------------------------------------------------ */
 
 static void qntb_report_link(struct qntb_dev *q, u32 ev)
@@ -401,6 +557,49 @@ static void qntb_report_link(struct qntb_dev *q, u32 ev)
 	ntb_link_event(&q->ntb);
 }
 
+/*
+ * Fabric mode: PEER_LINK_CHG (read after EVENT_STATUS was cleared, so a
+ * later change raises a new event) names the peers whose link changed.
+ * PEER[pidx].LINK_GEN starts at 0 with the link down and counts every
+ * change, so an even value means down. If a peer's link went down since the
+ * last event, report that peer down once before its current state, as
+ * qntb_report_link() does for the single link; other peers are not touched.
+ * The current state is read again by the clients, and may be up already.
+ */
+static void qntb_fabric_report_link(struct qntb_dev *q)
+{
+	u32 chg = qr(q, QNTB_REG_PEER_LINK_CHG);
+	unsigned long down = 0;
+	int i;
+
+	if (chg == ~0U)
+		chg = 0;
+	chg &= GENMASK(q->peer_cnt - 1, 0);
+	if (chg)
+		qw(q, QNTB_REG_PEER_LINK_CHG, chg);
+	for (i = 0; i < q->peer_cnt; i++) {
+		u32 gen, old = q->peer_gen[i];
+
+		if (!(chg & BIT(i)))
+			continue;
+		gen = qr(q, peer_reg(i, QNTB_PEER_LINK_GEN));
+		if (gen == ~0U || gen == old)
+			continue;
+		if (gen - old >= 2 || !(gen & 1))
+			down |= BIT(i);
+		dev_info(&q->ntb.pdev->dev, "peer %d (port %u): link %s\n",
+			 i, q->peer_port[i], !(gen & 1) ? "down" :
+			 gen - old >= 2 ? "down and up" : "up");
+		q->peer_gen[i] = gen;
+	}
+	if (down) {
+		WRITE_ONCE(q->force_down, down);
+		ntb_link_event(&q->ntb);
+		WRITE_ONCE(q->force_down, 0);
+	}
+	ntb_link_event(&q->ntb);
+}
+
 static irqreturn_t qntb_event_isr(int irq, void *data)
 {
 	struct qntb_dev *q = data;
@@ -410,7 +609,9 @@ static irqreturn_t qntb_event_isr(int irq, void *data)
 		return IRQ_NONE;
 	ev &= QNTB_EVT_ALL;
 	qw(q, QNTB_REG_EVENT_STATUS, ev);
-	if (ev & (QNTB_EVT_LINK_UP | QNTB_EVT_LINK_DOWN))
+	if ((ev & (QNTB_EVT_LINK_UP | QNTB_EVT_LINK_DOWN)) && q->fabric)
+		qntb_fabric_report_link(q);
+	else if (ev & (QNTB_EVT_LINK_UP | QNTB_EVT_LINK_DOWN))
 		qntb_report_link(q, ev);
 	if (ev & (QNTB_EVT_DMA_DONE | QNTB_EVT_DMA_ERR))
 		qntb_dma_event(q);
@@ -483,6 +684,38 @@ static void qntb_stop(struct qntb_dev *q)
 	qntb_barrier(q);
 }
 
+/*
+ * Fabric mode: own port and the peers' ports. The peers are the other ports
+ * in ascending order, and windows are not there yet (MW_COUNT reads 0).
+ */
+static int qntb_read_fabric_config(struct qntb_dev *q)
+{
+	struct pci_dev *pdev = q->ntb.pdev;
+	u32 ports, port;
+	int i;
+
+	q->port = qr(q, QNTB_REG_PORT);
+	ports = qr(q, QNTB_REG_PORTS);
+	q->peer_cnt = qr(q, QNTB_REG_PEER_COUNT);
+	if (!(q->features & QNTB_FEAT_FABRIC) || q->mw_count ||
+	    ports < 2 || ports > QNTB_MAX_PEERS + 1 || q->port >= ports ||
+	    q->peer_cnt != ports - 1) {
+		dev_err(&pdev->dev, "bad fabric configuration (port %u of %u, %u peers)\n",
+			q->port, ports, q->peer_cnt);
+		return -ENODEV;
+	}
+	for (i = 0; i < q->peer_cnt; i++) {
+		port = qr(q, peer_reg(i, QNTB_PEER_PORT));
+		if (port != (i < q->port ? i : i + 1)) {
+			dev_err(&pdev->dev, "bad port %u for peer %d\n", port, i);
+			return -ENODEV;
+		}
+		q->peer_port[i] = port;
+		q->peer_gen[i] = qr(q, peer_reg(i, QNTB_PEER_LINK_GEN));
+	}
+	return 0;
+}
+
 static int qntb_read_config(struct qntb_dev *q)
 {
 	struct pci_dev *pdev = q->ntb.pdev;
@@ -498,7 +731,7 @@ static int qntb_read_config(struct qntb_dev *q)
 	q->db_valid = qr64(q, QNTB_REG_DB_VALID);
 	q->db_hi = upper_32_bits(q->db_valid) != 0;
 
-	if (q->spad_count > QNTB_MAX_SPADS || !q->mw_count ||
+	if (q->spad_count > QNTB_MAX_SPADS || (!q->mw_count && !q->fabric) ||
 	    q->mw_count > QNTB_MAX_MWS || !q->db_vec_count ||
 	    q->db_vec_count > QNTB_MAX_DBVEC || !q->db_valid ||
 	    q->msix_spare > QNTB_MSIX_MAX_VECTORS ||
@@ -509,6 +742,8 @@ static int qntb_read_config(struct qntb_dev *q)
 		dev_err(&pdev->dev, "bad device configuration\n");
 		return -ENODEV;
 	}
+	if (q->fabric && qntb_read_fabric_config(q))
+		return -ENODEV;
 
 	for (i = 0; i < q->mw_count; i++) {
 		u32 bar = qr(q, mw_reg(i, QNTB_MW_BAR));
@@ -551,8 +786,15 @@ static int qntb_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!q)
 		return -ENOMEM;
 	q->ntb.pdev = pdev;
-	q->ntb.topo = NTB_TOPO_NONE;	/* single peer, like ntb_hw_epf */
-	q->ntb.ops = &qntb_ops;
+	q->fabric = id->device == QNTB_PCI_DEVICE_ID_FABRIC;
+	if (q->fabric) {
+		q->ntb.topo = NTB_TOPO_SWITCH;
+		q->ntb.ops = &qntb_fabric_ops;
+	} else {
+		q->ntb.topo = NTB_TOPO_NONE;	/* single peer, like ntb_hw_epf */
+		q->ntb.ops = &qntb_ops;
+	}
+	spin_lock_init(&q->peer_sel_lock);
 	INIT_WORK(&q->dead_work, qntb_dead_work);
 
 	ret = pcim_enable_device(pdev);
@@ -569,7 +811,8 @@ static int qntb_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	magic = qr(q, QNTB_REG_MAGIC);
 	ver = qr(q, QNTB_REG_VERSION);
-	if (magic != QNTB_MAGIC || (ver >> 16) != (QNTB_VERSION >> 16)) {
+	if (magic != QNTB_MAGIC || (ver >> 16) != (QNTB_VERSION >> 16) ||
+	    (q->fabric && ver < QNTB_VERSION_FABRIC)) {
 		dev_err(&pdev->dev, "unsupported device (magic %#x, version %#x)\n",
 			magic, ver);
 		return -ENODEV;
@@ -609,12 +852,19 @@ static int qntb_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	   QNTB_EVT_DMA_DONE | QNTB_EVT_DMA_ERR);
 	ntb_link_event(&q->ntb);
 
-	dev_info(&pdev->dev,
-		 "qntb %u.%u side %c: %u MW, %u spads, %u doorbells, %u db vectors\n",
-		 ver >> 16, ver & 0xffff,
-		 (qr(q, QNTB_REG_LINK_STATUS) & QNTB_LINK_SIDE) ? 'B' : 'A',
-		 q->mw_count, q->spad_count, (unsigned int)hweight64(q->db_valid),
-		 q->db_vec_count);
+	if (q->fabric)
+		dev_info(&pdev->dev,
+			 "qntb %u.%u fabric port %u of %u: %u spads, %u doorbells, %u db vectors\n",
+			 ver >> 16, ver & 0xffff, q->port, q->peer_cnt + 1,
+			 q->spad_count, (unsigned int)hweight64(q->db_valid),
+			 q->db_vec_count);
+	else
+		dev_info(&pdev->dev,
+			 "qntb %u.%u side %c: %u MW, %u spads, %u doorbells, %u db vectors\n",
+			 ver >> 16, ver & 0xffff,
+			 (qr(q, QNTB_REG_LINK_STATUS) & QNTB_LINK_SIDE) ? 'B' : 'A',
+			 q->mw_count, q->spad_count, (unsigned int)hweight64(q->db_valid),
+			 q->db_vec_count);
 	return 0;
 
 err_dma:
@@ -638,6 +888,9 @@ static void qntb_remove(struct pci_dev *pdev)
 	qntb_dma_remove(q);	/* clients have released their channels */
 	/* No interrupts past this point: mask, flush, then free handlers. */
 	qntb_mask_all(q);
+	/* Fabric: doorbell bits of other ports stay set while masked (clear them). */
+	if (q->fabric)
+		qw64_db(q, QNTB_REG_DB_STATUS, q->db_valid);
 	qntb_barrier(q);
 	qntb_free_irqs(q, q->db_vec_count);
 	qntb_dma_kill(q);	/* no ISR can schedule a tasklet now */
@@ -658,6 +911,7 @@ static void qntb_shutdown(struct pci_dev *pdev)
 
 static const struct pci_device_id qntb_pci_ids[] = {
 	{ PCI_DEVICE(QNTB_PCI_VENDOR_ID, QNTB_PCI_DEVICE_ID) },
+	{ PCI_DEVICE(QNTB_PCI_VENDOR_ID, QNTB_PCI_DEVICE_ID_FABRIC) },
 	{ 0 }
 };
 MODULE_DEVICE_TABLE(pci, qntb_pci_ids);

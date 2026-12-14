@@ -19,6 +19,7 @@
 #define QNTB_MAX_SPADS	128
 #define QNTB_MAX_MWS	2
 #define QNTB_MAX_DBVEC	32
+#define QNTB_MAX_PEERS	7		/* fabric: up to 8 ports */
 
 struct qntb_dev;
 struct qntb_dma_chan;
@@ -51,6 +52,15 @@ struct qntb_dev {
 	bool force_link_down;		/* report a down before an up (SPEC §10.2) */
 	int dead;			/* device stopped answering (set once) */
 	struct work_struct dead_work;	/* tell clients in process context */
+
+	/* Fabric mode (multi-port, PCI ID QNTB_PCI_DEVICE_ID_FABRIC) */
+	bool fabric;
+	u32 port;			/* own port */
+	u32 peer_cnt;			/* peers, indexed by pidx */
+	u32 peer_port[QNTB_MAX_PEERS];	/* port of each pidx, ascending */
+	u32 peer_gen[QNTB_MAX_PEERS];	/* PEER[pidx].LINK_GEN last seen by the ISR */
+	unsigned long force_down;	/* pidx bits reported down for one event */
+	spinlock_t peer_sel_lock;	/* PEER_SEL and the access it selects */
 
 	/* DMA engine (qntb_dma.c) */
 	u32 dma_chan_count;
@@ -99,6 +109,11 @@ static inline void qw64_db(struct qntb_dev *q, u32 off, u64 val)
 static inline u32 mw_reg(int widx, u32 field)
 {
 	return QNTB_REG_MW_BASE + widx * QNTB_REG_MW_STRIDE + field;
+}
+
+static inline u32 peer_reg(int pidx, u32 field)
+{
+	return QNTB_REG_PEER_BASE + pidx * QNTB_REG_PEER_STRIDE + field;
 }
 
 int qntb_barrier(struct qntb_dev *q);
