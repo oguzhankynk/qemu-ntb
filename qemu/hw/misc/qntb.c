@@ -2045,8 +2045,9 @@ static void qntb_on_hello(QntbConn *c, const QntbMsg *m)
 
 /*
  * Under lock, fabric mode: refuse connection @c, which is not bound. A
- * refusal is logged once per peer port (once for all invalid ports) until
- * that port binds again. The connecting side backs off (qntb_connector).
+ * refusal is logged once per peer port (once for all invalid ports and
+ * other fabrics) until that port binds again. The connecting side backs
+ * off (qntb_link_connect).
  */
 static void G_GNUC_PRINTF(3, 4) qntb_refuse(QntbConn *c, QntbPeer *p,
                                             const char *fmt, ...)
@@ -2097,14 +2098,15 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
         qntb_refuse(c, NULL, "protocol version %u", h.h.version);
         return;
     }
-    p = h.port < s->ports && h.port != s->port ?
-        qntb_peer_of_port(s, h.port) : NULL;
+    /* another fabric's port numbers say nothing about our peers */
     if (h.fabric_id != s->fabric_id || h.ports != s->ports) {
-        qntb_refuse(c, p, "port %u is in fabric %" PRIu64 " with %u ports, "
+        qntb_refuse(c, NULL, "port %u is in fabric %" PRIu64 " with %u ports, "
                     "this is fabric %" PRIu64 " with %u", h.port,
                     h.fabric_id, h.ports, s->fabric_id, s->ports);
         return;
     }
+    p = h.port < s->ports && h.port != s->port ?
+        qntb_peer_of_port(s, h.port) : NULL;
     if (!p) {
         qntb_refuse(c, NULL, "the peer says it is port %u", h.port);
         return;
