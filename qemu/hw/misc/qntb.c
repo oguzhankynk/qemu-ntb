@@ -3492,20 +3492,39 @@ static void qntb_xlat_ctrl(QntbState *s, unsigned i, uint32_t val)
     qntb_fast_offer(qntb_peer0(s));
 }
 
+/*
+ * Under lock: PEER_DB_SET. Fabric mode rings every peer whose link is up
+ * (Linux peer_db_set names no peer; clients split the bits among the
+ * ports). A peer that is down gets nothing, now or later, and that is not
+ * a dropped operation: no PEER_DROP.
+ */
 static void qntb_peer_db(QntbState *s, uint64_t bits)
 {
-    QntbPeer *p = qntb_peer0(s);
-    QntbDbSet d = { .accept = p->peer_accept, .bits = bits };
+    for (unsigned i = 0; i < s->n_peers; i++) {
+        QntbPeer *p = &s->peers[i];
+        QntbDbSet d = { .accept = p->peer_accept, .bits = bits };
 
-    if (s->fabric) {
-        return;                     /* fabric doorbells: not yet */
+        if (!p->up) {
+            if (!s->fabric) {
+                qntb_peer_dropped(p);
+            }
+            continue;
+        }
+        qntb_send(p, QNTB_MSG_DB_SET, &d, sizeof(d), NULL, 0);
+        s->peer_posted = true;
     }
-    if (!p->up) {
-        qntb_peer_dropped(p);
-        return;
+}
+
+/*
+ * Under lock: the peer that PEER_SPAD reaches. Two-node mode: the peer;
+ * fabric mode: the one PEER_SEL selects, NULL if it selects none.
+ */
+static QntbPeer *qntb_spad_peer(QntbState *s)
+{
+    if (!s->fabric) {
+        return qntb_peer0(s);
     }
-    qntb_send(p, QNTB_MSG_DB_SET, &d, sizeof(d), NULL, 0);
-    s->peer_posted = true;
+    return s->peer_sel < s->n_peers ? &s->peers[s->peer_sel] : NULL;
 }
 
 static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
@@ -3517,12 +3536,13 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
         return;
     }
     if (off >= QNTB_REG_PEER_SPAD && off < QNTB_REG_PEER_SPAD + 4 * s->spads) {
-        QntbSpadWr w = { .accept = p->peer_accept,
-                         .idx = (off - QNTB_REG_PEER_SPAD) / 4, .val = val };
+        QntbSpadWr w = { .idx = (off - QNTB_REG_PEER_SPAD) / 4, .val = val };
 
-        if (s->fabric) {
-            return;                 /* fabric PEER_SPAD (PEER_SEL): not yet */
+        p = qntb_spad_peer(s);
+        if (!p) {
+            return;                 /* PEER_SEL selects no peer: dropped */
         }
+        w.accept = p->peer_accept;
         if (!p->up) {
             qntb_peer_dropped(p);
             return;
@@ -3692,16 +3712,22 @@ static bool qntb_bar0_valid(hwaddr addr, unsigned size)
            addr + size <= QNTB_BAR0_SIZE;
 }
 
+/*
+ * PEER_SPAD read: a call to that one peer (fabric: the one PEER_SEL
+ * selects), no other peer is waited for. All ones if it is down.
+ */
 static uint32_t qntb_peer_spad_read(QntbState *s, uint32_t idx)
 {
-    QntbPeer *p = qntb_peer0(s);
+    QntbPeer *p;
     QntbSpadRd r = { .idx = idx };
     uint32_t v = ~0u, code;
 
-    if (s->fabric) {
-        return ~0u;                 /* fabric PEER_SPAD (PEER_SEL): not yet */
-    }
     qemu_mutex_lock(&s->lock);
+    p = qntb_spad_peer(s);
+    if (!p) {
+        qemu_mutex_unlock(&s->lock);
+        return ~0u;
+    }
     if (!p->up) {
         qntb_peer_dropped(p);
         qemu_mutex_unlock(&s->lock);
