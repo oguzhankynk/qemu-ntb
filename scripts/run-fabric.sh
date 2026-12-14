@@ -20,12 +20,19 @@
 # starts the VM and kills it again once for every delay in KILL_DELAYS
 # (seconds, default below), counted from the moment its device listens on
 # the fabric: the device dies while it connects and says HELLO.
-# sync/<vm>.replace: the harness stops that VM's QEMU (SIGSTOP), so that its
-# sockets stay open, removes its fabric socket and lock files, and starts the
-# VM again at once: a lower port gets a HELLO from a peer whose old
-# connection is still live and replaces it. The stopped QEMU is killed
-# REPLACE_KILL_S seconds later. The run fails if no lower port logged a
-# replaced connection.
+# sync/<vm>.replace: the harness starts that VM again while its old QEMU
+# still runs, with the fabric directory behind a symlink to an empty
+# directory: the new device starts (as slowly as it likes: sanitizer
+# builds, many VMs) and listens there, and finds no peer. Then the harness
+# stops the old QEMU (SIGSTOP), so that its sockets stay open, moves the new
+# device's socket into the fabric directory (the old socket and lock files
+# go first; leaving the old lock behind is on purpose) and points the
+# symlink at it. The new device's next connect attempt (every 100 ms)
+# reaches the lower ports well within their 2 s keepalive: a lower port
+# gets a HELLO from a peer whose old connection is still live and replaces
+# it. The stopped QEMU is killed REPLACE_KILL_S seconds later. The run
+# fails if no lower port logged a replaced connection; the VM must not be
+# port 0 (no lower port).
 # sync/<vm>.stop: the harness stops that VM's QEMU (SIGSTOP) and creates
 # sync/<vm>.paused; sync/<vm>.cont lets it run again (SIGCONT) and creates
 # sync/<vm>.resumed. Its connections stay open meanwhile: its peers see a
@@ -53,11 +60,12 @@ NETPORT=""
 [ "${CTRL_NET:-1}" != 0 ] && NETPORT=$((20000 + $$ % 20000))
 
 declare -A pid boot port
+# start_vm <vm> [fabric dir]
 start_vm() {
     local x=$1
     boot[$x]=$(( ${boot[$x]:-0} + 1 ))
     echo "${boot[$x]}" > "$SHARE/sync/$x.boot"
-    FABRIC="$FDIR:${port[$x]}:$N" MESH_NET="$NETPORT" \
+    FABRIC="${2:-$FDIR}:${port[$x]}:$N" MESH_NET="$NETPORT" \
         MESH_MAC="52:54:00:42:00:0$((port[$x] + 1))" AUTORUN=autorun.sh \
         timeout "$TIMEOUT" "$ROOT/scripts/run-vm.sh" "$x" \
         > "$LOGS/vm-$x.log" 2>&1 < /dev/null &
@@ -72,14 +80,27 @@ kill_vm() {
     mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot${boot[$x]}.log"
 }
 
-# Starts VM $1 and kills it again for every delay in KILL_DELAYS.
+# Waits up to 60 s for the fabric socket of VM $1's device [in dir $2].
+wait_sock() {
+    local t=0 sock="${2:-$FDIR}/port${port[$1]}.sock"
+    while [ ! -S "$sock" ]; do
+        [ $((t += 1)) -gt 6000 ] && return 1
+        sleep 0.01
+    done
+}
+
+# Starts VM $1 and kills it again for every delay in KILL_DELAYS. No other
+# request is served meanwhile.
 kill_cycles() {
-    local x=$1 d t sock="$FDIR/port${port[$x]}.sock"
+    local x=$1 d
     for d in $KILL_DELAYS; do
-        rm -f "$sock"           # wait for the new device's socket below
+        rm -f "$FDIR/port${port[$x]}.sock"  # wait for the new device's socket
         start_vm "$x"
-        t=0
-        while [ ! -S "$sock" ] && [ $((t += 1)) -le 6000 ]; do sleep 0.01; done
+        if ! wait_sock "$x"; then
+            harness_fail "VM $x: its device did not listen within 60 s (cycle ${d}s)"
+            kill_vm "$x"
+            return
+        fi
         sleep "$d"
         kill_vm "$x"
         echo "=== $x killed ${d}s after its device listened (boot ${boot[$x]})"
@@ -134,16 +155,28 @@ while [ $ndone -lt "$N" ]; do
         fi
         if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
             rm -f "$SHARE/sync/$x.replace"
-            stopped[$x]=$(pgrep -P "${pid[$x]}")
-            kill -STOP "${stopped[$x]}"
+            [ "${port[$x]}" = 0 ] &&
+                harness_fail "replace: VM $x is port 0, no lower port can replace its connection"
+            old=$(pgrep -P "${pid[$x]}")
+            if [ -z "$old" ]; then
+                harness_fail "replace: VM $x has no QEMU"
+                continue
+            fi
+            stopped[$x]=$old
             stopped_pid[$x]=${pid[$x]}
-            stop_due[$x]=$(( $(date +%s) + REPLACE_KILL_S ))
-            rm -f "$FDIR/port${port[$x]}.sock" "$FDIR/port${port[$x]}.lock"
+            wdir="$RUN/fabric-wait-$x" alt="$RUN/fabric-$x"
+            mkdir -p "$wdir"; ln -sfn "$wdir" "$alt"
             mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot${boot[$x]}.log"
-            start_vm "$x"
+            start_vm "$x" "$alt"
+            wait_sock "$x" "$wdir" ||
+                harness_fail "replace: the new device of VM $x did not listen within 60 s"
+            kill -STOP "$old"
+            rm -f "$FDIR/port${port[$x]}.sock" "$FDIR/port${port[$x]}.lock"
+            mv "$wdir/port${port[$x]}.sock" "$FDIR/"
+            ln -s "$FDIR" "$alt.new" && mv -T "$alt.new" "$alt"
+            stop_due[$x]=$(( $(date +%s) + REPLACE_KILL_S ))
             replaced="$replaced $x"
-            echo "=== $x stopped and started again (boot ${boot[$x]})"
-            touch "$SHARE/sync/$x.replaced"
+            echo "=== $x started again, old QEMU stopped (boot ${boot[$x]})"
             continue
         fi
         if [ -z "${killed[$x]:-}" ] &&
