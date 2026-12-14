@@ -63,7 +63,7 @@ start_vm() {
 # Kills VM $1's QEMU and keeps its log as the log of that boot.
 kill_vm() {
     local x=$1
-    pkill -KILL -P "${pid[$x]}" -f qemu-system
+    pkill -KILL -P "${pid[$x]}"     # QEMU is timeout's only child
     wait "${pid[$x]}" 2>/dev/null
     mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot${boot[$x]}.log"
 }
@@ -99,10 +99,17 @@ while [ $ndone -lt "$N" ]; do
             echo "=== $x: stopped QEMU of the earlier boot killed"
             unset "stopped[$x]"
         fi
-        [ -n "${finished[$x]:-}" ] && continue
+        if [ -n "${finished[$x]:-}" ]; then
+            for r in kill cycle replace; do
+                [ -e "$SHARE/sync/$x.$r" ] || continue
+                harness_fail "VM $x had finished when sync/$x.$r came"
+                rm -f "$SHARE/sync/$x.$r"
+            done
+            continue
+        fi
         if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
             rm -f "$SHARE/sync/$x.replace"
-            stopped[$x]=$(pgrep -P "${pid[$x]}" -f qemu-system)
+            stopped[$x]=$(pgrep -P "${pid[$x]}")
             kill -STOP "${stopped[$x]}"
             stopped_pid[$x]=${pid[$x]}
             stop_due[$x]=$(( $(date +%s) + REPLACE_KILL_S ))
@@ -126,7 +133,7 @@ while [ $ndone -lt "$N" ]; do
         if [ -n "${killed[$x]:-}" ]; then
             if [ -e "$SHARE/sync/$x.restart" ]; then
                 rm -f "$SHARE/sync/$x.kill" "$SHARE/sync/$x.cycle" \
-                      "$SHARE/sync/$x.restart"
+                      "$SHARE/sync/$x.killed" "$SHARE/sync/$x.restart"
                 unset "killed[$x]"; nkilled=$((nkilled - 1))
                 start_vm "$x"
                 echo "=== $x restarted (boot ${boot[$x]})"
