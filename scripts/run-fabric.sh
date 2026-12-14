@@ -26,6 +26,10 @@
 # connection is still live and replaces it. The stopped QEMU is killed
 # REPLACE_KILL_S seconds later. The run fails if no lower port logged a
 # replaced connection.
+# sync/<vm>.stop: the harness stops that VM's QEMU (SIGSTOP) and creates
+# sync/<vm>.paused; sync/<vm>.cont lets it run again (SIGCONT) and creates
+# sync/<vm>.resumed. Its connections stay open meanwhile: its peers see a
+# peer that has stopped answering.
 # Logs: out/logs/vm-<x>.log (earlier boots: vm-<x>-boot<n>.log), results:
 # out/share/result-<x>.txt. A QEMU log with an assertion failure or a
 # sanitizer error fails the run.
@@ -88,7 +92,7 @@ for ((i = 0; i < N; i++)); do
 done
 
 # Serve restart requests until every VM has finished.
-declare -A finished=() killed=() stopped=() stopped_pid=() stop_due=()
+declare -A finished=() killed=() stopped=() stopped_pid=() stop_due=() paused=()
 ndone=0 nkilled=0 replaced=""
 deadline=$(( $(date +%s) + TIMEOUT * 3 ))
 while [ $ndone -lt "$N" ]; do
@@ -105,6 +109,27 @@ while [ $ndone -lt "$N" ]; do
                 harness_fail "VM $x had finished when sync/$x.$r came"
                 rm -f "$SHARE/sync/$x.$r"
             done
+            continue
+        fi
+        if [ -e "$SHARE/sync/$x.stop" ] && [ -z "${paused[$x]:-}" ]; then
+            rm -f "$SHARE/sync/$x.stop"
+            paused[$x]=$(pgrep -P "${pid[$x]}")
+            if [ -z "${paused[$x]}" ]; then
+                harness_fail "VM $x: no QEMU to stop"
+                unset "paused[$x]"
+            else
+                kill -STOP "${paused[$x]}"
+                echo "=== $x stopped (SIGSTOP)"
+                touch "$SHARE/sync/$x.paused"
+            fi
+            continue
+        fi
+        if [ -e "$SHARE/sync/$x.cont" ] && [ -n "${paused[$x]:-}" ]; then
+            rm -f "$SHARE/sync/$x.cont"
+            kill -CONT "${paused[$x]}"
+            unset "paused[$x]"
+            echo "=== $x continued (SIGCONT)"
+            touch "$SHARE/sync/$x.resumed"
             continue
         fi
         if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
@@ -152,6 +177,10 @@ while [ $ndone -lt "$N" ]; do
 done
 for x in "${!stopped[@]}"; do
     kill -KILL "${stopped[$x]}"; wait "${stopped_pid[$x]}" 2>/dev/null
+done
+for x in "${!paused[@]}"; do
+    harness_fail "VM $x was stopped and never continued"
+    kill -CONT "${paused[$x]}"
 done
 for x in "${VMS[@]}"; do
     if [ -n "${killed[$x]:-}" ]; then
