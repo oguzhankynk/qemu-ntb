@@ -332,7 +332,7 @@ static u32 qntb_peer_spad_read(struct ntb_dev *ntb, int pidx, int sidx)
 	struct qntb_dev *q = ntb_qdev(ntb);
 
 	if (pidx != NTB_DEF_PEER_IDX || sidx < 0 || sidx >= q->spad_count)
-		return 0;
+		return ~0U;	/* as fabric mode and a dead device */
 	return qr(q, QNTB_REG_PEER_SPAD + 4 * sidx);
 }
 
