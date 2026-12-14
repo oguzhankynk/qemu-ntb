@@ -1218,8 +1218,9 @@ static void qntb_sync(QntbState *s)
     qemu_mutex_unlock(&s->tx_lock);
     /* one after the other: each wait is bounded by its own connection */
     for (unsigned i = 0; i < n; i++) {
+        /* a call failed by qntb_fail_waiters "returns" with code LINK */
         if (qntb_call_conn(s, cs[i], QNTB_MSG_SYNC, &call, sizeof(call),
-                           NULL, 0, NULL, 0, &code)) {
+                           NULL, 0, NULL, 0, &code) && code == QNTB_OK) {
             qemu_mutex_lock(&s->tx_lock);
             if (seq[i] > cs[i]->sync_seq) {
                 cs[i]->sync_seq = seq[i];
