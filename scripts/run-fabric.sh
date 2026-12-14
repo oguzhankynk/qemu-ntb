@@ -16,8 +16,19 @@
 # sync/<vm>.restart exists, the harness starts the VM again (and removes the
 # request files). sync/<vm>.boot holds the boot number (1, 2, ...) and is
 # written before each start.
+# sync/<vm>.cycle works as .kill, but before it creates .killed the harness
+# starts the VM and kills it again once for every delay in KILL_DELAYS
+# (seconds, default below), counted from the moment its device listens on
+# the fabric: the device dies while it connects and says HELLO.
+# sync/<vm>.replace: the harness stops that VM's QEMU (SIGSTOP), so that its
+# sockets stay open, removes its fabric socket and lock files, and starts the
+# VM again at once: a lower port gets a HELLO from a peer whose old
+# connection is still live and replaces it. The stopped QEMU is killed
+# REPLACE_KILL_S seconds later. The run fails if no lower port logged a
+# replaced connection.
 # Logs: out/logs/vm-<x>.log (earlier boots: vm-<x>-boot<n>.log), results:
-# out/share/result-<x>.txt
+# out/share/result-<x>.txt. A QEMU log with an assertion failure or a
+# sanitizer error fails the run.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,6 +43,8 @@ echo "${VMS[*]}" > "$SHARE/fabric.txt"
 printf '%s\n' "${TEST_ARGS:-}" > "$SHARE/test-args"
 FDIR="$RUN/fabric"
 mkdir -p "$FDIR"
+KILL_DELAYS="${KILL_DELAYS:-0 0 0.001 0.002 0.005 0.01 0.02 0.05 0.1 0.2 0.3 0.5}"
+REPLACE_KILL_S="${REPLACE_KILL_S:-5}"
 NETPORT=""
 [ "${CTRL_NET:-1}" != 0 ] && NETPORT=$((20000 + $$ % 20000))
 
@@ -47,30 +60,73 @@ start_vm() {
     pid[$x]=$!
 }
 
+# Kills VM $1's QEMU and keeps its log as the log of that boot.
+kill_vm() {
+    local x=$1
+    pkill -KILL -P "${pid[$x]}" -f qemu-system
+    wait "${pid[$x]}" 2>/dev/null
+    mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot${boot[$x]}.log"
+}
+
+# Starts VM $1 and kills it again for every delay in KILL_DELAYS.
+kill_cycles() {
+    local x=$1 d t sock="$FDIR/port${port[$x]}.sock"
+    for d in $KILL_DELAYS; do
+        rm -f "$sock"           # wait for the new device's socket below
+        start_vm "$x"
+        t=0
+        while [ ! -S "$sock" ] && [ $((t += 1)) -le 6000 ]; do sleep 0.01; done
+        sleep "$d"
+        kill_vm "$x"
+        echo "=== $x killed ${d}s after its device listened (boot ${boot[$x]})"
+    done
+}
+
 for ((i = 0; i < N; i++)); do
     port[${VMS[$i]}]=$i
     start_vm "${VMS[$i]}"
 done
 
 # Serve restart requests until every VM has finished.
-declare -A finished=() killed=()
-ndone=0 nkilled=0
+declare -A finished=() killed=() stopped=() stopped_pid=() stop_due=()
+ndone=0 nkilled=0 replaced=""
 deadline=$(( $(date +%s) + TIMEOUT * 3 ))
 while [ $ndone -lt "$N" ]; do
     for x in "${VMS[@]}"; do
+        if [ -n "${stopped[$x]:-}" ] && [ "$(date +%s)" -ge "${stop_due[$x]}" ]; then
+            kill -KILL "${stopped[$x]}"
+            wait "${stopped_pid[$x]}" 2>/dev/null
+            echo "=== $x: stopped QEMU of the earlier boot killed"
+            unset "stopped[$x]"
+        fi
         [ -n "${finished[$x]:-}" ] && continue
-        if [ -e "$SHARE/sync/$x.kill" ] && [ -z "${killed[$x]:-}" ]; then
-            pkill -KILL -P "${pid[$x]}" -f qemu-system
-            wait "${pid[$x]}" 2>/dev/null
+        if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
+            rm -f "$SHARE/sync/$x.replace"
+            stopped[$x]=$(pgrep -P "${pid[$x]}" -f qemu-system)
+            kill -STOP "${stopped[$x]}"
+            stopped_pid[$x]=${pid[$x]}
+            stop_due[$x]=$(( $(date +%s) + REPLACE_KILL_S ))
+            rm -f "$FDIR/port${port[$x]}.sock" "$FDIR/port${port[$x]}.lock"
             mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot${boot[$x]}.log"
+            start_vm "$x"
+            replaced="$replaced $x"
+            echo "=== $x stopped and started again (boot ${boot[$x]})"
+            touch "$SHARE/sync/$x.replaced"
+            continue
+        fi
+        if [ -z "${killed[$x]:-}" ] &&
+           { [ -e "$SHARE/sync/$x.kill" ] || [ -e "$SHARE/sync/$x.cycle" ]; }; then
+            kill_vm "$x"
             echo "=== $x killed (boot ${boot[$x]})"
+            [ -e "$SHARE/sync/$x.cycle" ] && kill_cycles "$x"
             killed[$x]=1; nkilled=$((nkilled + 1))
             touch "$SHARE/sync/$x.killed"
             continue
         fi
         if [ -n "${killed[$x]:-}" ]; then
             if [ -e "$SHARE/sync/$x.restart" ]; then
-                rm -f "$SHARE/sync/$x.kill" "$SHARE/sync/$x.restart"
+                rm -f "$SHARE/sync/$x.kill" "$SHARE/sync/$x.cycle" \
+                      "$SHARE/sync/$x.restart"
                 unset "killed[$x]"; nkilled=$((nkilled - 1))
                 start_vm "$x"
                 echo "=== $x restarted (boot ${boot[$x]})"
@@ -87,6 +143,9 @@ while [ $ndone -lt "$N" ]; do
     [ "$(date +%s)" -gt "$deadline" ] && break
     sleep 0.2
 done
+for x in "${!stopped[@]}"; do
+    kill -KILL "${stopped[$x]}"; wait "${stopped_pid[$x]}" 2>/dev/null
+done
 for x in "${VMS[@]}"; do
     if [ -n "${killed[$x]:-}" ]; then
         harness_fail "VM $x was killed and never restarted"
@@ -95,6 +154,20 @@ for x in "${VMS[@]}"; do
     fi
 done
 rm -rf "$RUN"
+
+# The replace path: a lower port saw the new connection replace the old one
+for x in $replaced; do
+    [ "${port[$x]}" = 0 ] && continue
+    grep -q "port ${port[$x]} connected, replacing" "$LOGS"/vm-*.log ||
+        harness_fail "no peer replaced the old connection of VM $x"
+done
+QPAT='Assertion .*failed|ERROR: AddressSanitizer|ERROR: LeakSanitizer|runtime error:'
+for f in "$LOGS"/vm-*.log; do
+    if grep -qE "$QPAT" "$f"; then
+        harness_fail "$(basename "$f"): QEMU assertion or sanitizer error"
+        grep -E "$QPAT" "$f" | head -n 5
+    fi
+done
 
 for x in "${VMS[@]}"; do
     check_result "$x"
