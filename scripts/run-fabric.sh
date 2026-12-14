@@ -48,6 +48,9 @@ case "$N" in [2-8]) ;; *) echo "N must be 2..8" >&2; exit 2 ;; esac
 NTB_IMPL=qemu
 . "$ROOT/scripts/lib-harness.sh"
 
+# The test modules are copied as they are: refuse a stale one
+m="$ROOT/tests/kmod/ntb_linkrec"
+[ "$m.c" -nt "$m.ko" ] && { echo "$m.ko is missing or older than its source: make -C tests/kmod" >&2; exit 2; }
 VMS=(a b c d e f g h); VMS=("${VMS[@]:0:$N}")
 prepare_share
 echo "${VMS[*]}" > "$SHARE/fabric.txt"
