@@ -120,6 +120,10 @@ from `tests/kmod/ntb_linkrec`, an NTB client that records the link mask
 client sees only for one callback counts. Then `ntb_tool` checks the port
 numbers. Build `tests/kmod` first (`make -C tests/kmod`). Run it with three
 and four VMs, and with `FAST_MW=off`.
+`TEST_ARGS="<vm> flap"` with `QNTB_OPTS=drop-link-down=on` covers a down the
+device never reports: no event comes for it, so the driver has to report
+it to its clients when the up event comes (the record must still show the
+victim's bit down and up, and dmesg "link down and up").
 `TEST_ARGS="<vm> replace"` restarts the VM through `.replace`, and
 `TEST_ARGS="<vm> cycle"` through `.cycle`; the other VMs check the same.
 
