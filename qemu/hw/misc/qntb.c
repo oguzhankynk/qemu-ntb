@@ -397,6 +397,7 @@ struct QntbConn {
     unsigned q_items;
     /* handshake, under s->lock */
     bool got_hello, got_ack;
+    bool hello_rx;              /* fabric: a HELLO was read (rx thread only) */
     int rx_fds[QNTB_MAX_RX_FDS];    /* received fds, rx thread only */
     unsigned n_rx_fds;
 };
@@ -2578,13 +2579,16 @@ static bool qntb_rx_fast(QntbState *s, QntbMsg *m)
 }
 
 /*
- * Fabric mode: true (and logged) if connection @c has not named its peer
- * within QNTB_UNBOUND_MS. Checked on every read timeout and after every
+ * Fabric mode, rx thread: true (and logged) if no HELLO came on connection
+ * @c within QNTB_UNBOUND_MS. Checked on every read timeout and after every
  * message, so a peer that sends PINGs but never its HELLO v3 is closed too.
+ * What counts is that the HELLO was read, not that it was applied: it may
+ * wait in the apply queue behind other peers' messages. A HELLO that is
+ * refused closes the connection when it is applied.
  */
 static bool qntb_unbound_expired(QntbConn *c, int64_t now)
 {
-    if (c->s->fabric && !qatomic_read(&c->bound) &&
+    if (c->s->fabric && !c->hello_rx && !qatomic_read(&c->bound) &&
         now - c->start_ms > QNTB_UNBOUND_MS) {
         qntb_log(c->s, QNTB_LOG_WARN, "qntb: port %u: no fabric HELLO within "
                  "%d ms, closing the connection", c->s->port, QNTB_UNBOUND_MS);
@@ -2817,6 +2821,9 @@ static void qntb_conn_run(QntbConn *c)
         }
         now = qntb_now_ms();
         qatomic_set(&c->last_rx_ms, now);
+        if (m->type == QNTB_MSG_HELLO) {
+            c->hello_rx = true;
+        }
         if (qntb_unbound_expired(c, now)) {
             g_free(m);
             break;
