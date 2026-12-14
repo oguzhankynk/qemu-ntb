@@ -10,6 +10,10 @@
  *   link    read: one Y/N per pidx (as ntb_tool), write: Y enables the
  *           link, N disables it
  *   record  one line per callback since probe: "<n> <mask in hex>"
+ *   badidx  read: what the peer scratchpad ops return for a bad index,
+ *           which no in-tree client passes: "<r1> <r2> <r3> <w1> <w2> <w3>",
+ *           r = ntb_peer_spad_read() in hex, w = ntb_peer_spad_write(),
+ *           for (pidx, sidx) = (peer count, 0), (-1, 0), (0, spad count)
  * The record keeps the first RECORD_LEN callbacks and counts the rest.
  */
 #include <linux/debugfs.h>
@@ -107,6 +111,23 @@ static const struct file_operations link_fops = {
 	.write = link_write,
 };
 
+static int badidx_show(struct seq_file *s, void *unused)
+{
+	struct linkrec *lr = s->private;
+	struct ntb_dev *ntb = lr->ntb;
+	int pc = ntb_peer_port_count(ntb), sc = ntb_spad_count(ntb);
+
+	seq_printf(s, "%x %x %x %d %d %d\n",
+		   ntb_peer_spad_read(ntb, pc, 0),
+		   ntb_peer_spad_read(ntb, -1, 0),
+		   ntb_peer_spad_read(ntb, 0, sc),
+		   ntb_peer_spad_write(ntb, pc, 0, 1),
+		   ntb_peer_spad_write(ntb, -1, 0, 1),
+		   ntb_peer_spad_write(ntb, 0, sc, 1));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(badidx);
+
 static int linkrec_probe(struct ntb_client *client, struct ntb_dev *ntb)
 {
 	struct linkrec *lr;
@@ -125,6 +146,7 @@ static int linkrec_probe(struct ntb_client *client, struct ntb_dev *ntb)
 	lr->dir = debugfs_create_dir(dev_name(&ntb->dev), linkrec_root);
 	debugfs_create_file("link", 0600, lr->dir, lr, &link_fops);
 	debugfs_create_file("record", 0400, lr->dir, lr, &record_fops);
+	debugfs_create_file("badidx", 0400, lr->dir, lr, &badidx_fops);
 	return 0;
 }
 
