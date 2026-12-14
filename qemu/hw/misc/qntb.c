@@ -3971,6 +3971,12 @@ static bool qntb_check_fabric(QntbState *s, Error **errp)
                    s->ports);
         return false;
     }
+    if (s->doorbells < s->ports) {
+        /* peer doorbells go to every port: clients use a bit per port */
+        error_setg(errp, "qntb: 'doorbells' must be at least 'ports' (%u)",
+                   s->ports);
+        return false;
+    }
     path = g_strdup_printf("%s/port%u.sock", s->fabric_dir, s->ports - 1);
     if (strlen(path) >= QNTB_SUN_PATH_MAX) {
         error_setg(errp, "qntb: fabric directory path too long");
