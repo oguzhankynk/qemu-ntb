@@ -47,8 +47,14 @@
  * the reply. Fabric mode does the round trip only with the peers that were
  * sent a state-changing message since the last one (qntb_sync).
  *
- * Lock order: resp_lock, then tx_lock, then fast_lock (innermost); s->lock,
- * then tx_lock; q_lock only with no other lock held (fast_lock inside it).
+ * Lock order: resp_lock, then tx_lock, then fast_lock; s->lock, then
+ * tx_lock; q_lock only with no other lock held (fast_lock inside it).
+ * log_lock is innermost of all.
+ *
+ * Log lines: QEMU's error-report functions use a location stack that the
+ * main thread changes (while it creates devices, for example), so only the
+ * main loop calls them. Every other thread queues its lines (qntb_log) and
+ * a bottom half prints them.
  *
  * Fast MW path (fast-mw=on, KVM only): when the target end opens a window
  * onto shared RAM, it sends the sender the RAM's file descriptor (GRANT).
@@ -236,6 +242,19 @@ enum {
 
 typedef struct QntbPeer QntbPeer;
 typedef struct QntbConn QntbConn;
+
+typedef enum {
+    QNTB_LOG_INFO,
+    QNTB_LOG_WARN,
+    QNTB_LOG_ERROR,
+} QntbLogLevel;
+
+/* A log line on its way to the main loop (qntb_log). */
+typedef struct QntbLogLine {
+    QSIMPLEQ_ENTRY(QntbLogLine) next;
+    QntbLogLevel level;
+    char *text;
+} QntbLogLine;
 
 typedef struct QntbMsg {
     QSIMPLEQ_ENTRY(QntbMsg) next;
@@ -557,6 +576,11 @@ struct QntbState {
     /* dma thread */
     QemuCond dma_cond;          /* work available / chunk finished */
     uint8_t *dma_buf;
+
+    /* log lines for the main loop, printed by log_bh */
+    QemuMutex log_lock;
+    QSIMPLEQ_HEAD(, QntbLogLine) log_q;
+    QEMUBH *log_bh;
 };
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -651,6 +675,53 @@ static bool qntb_ram_rw(QntbState *s, uint64_t addr, void *buf, uint64_t len,
         len -= l;
     }
     return true;
+}
+
+/* ---- logging ------------------------------------------------------------ */
+
+/* Any thread, any lock held: queue a line for the main loop. */
+static void G_GNUC_PRINTF(3, 4) qntb_log(QntbState *s, QntbLogLevel level,
+                                         const char *fmt, ...)
+{
+    QntbLogLine *l = g_new(QntbLogLine, 1);
+    va_list ap;
+
+    va_start(ap, fmt);
+    l->text = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    l->level = level;
+    qemu_mutex_lock(&s->log_lock);
+    QSIMPLEQ_INSERT_TAIL(&s->log_q, l, next);
+    qemu_mutex_unlock(&s->log_lock);
+    qemu_bh_schedule(s->log_bh);
+}
+
+/* Main loop: print the queued lines, in the order they were queued. */
+static void qntb_log_bh(void *opaque)
+{
+    QntbState *s = opaque;
+    QSIMPLEQ_HEAD(, QntbLogLine) q = QSIMPLEQ_HEAD_INITIALIZER(q);
+    QntbLogLine *l;
+
+    qemu_mutex_lock(&s->log_lock);
+    QSIMPLEQ_CONCAT(&q, &s->log_q);
+    qemu_mutex_unlock(&s->log_lock);
+    while ((l = QSIMPLEQ_FIRST(&q))) {
+        QSIMPLEQ_REMOVE_HEAD(&q, next);
+        switch (l->level) {
+        case QNTB_LOG_INFO:
+            info_report("%s", l->text);
+            break;
+        case QNTB_LOG_WARN:
+            warn_report("%s", l->text);
+            break;
+        default:
+            error_report("%s", l->text);
+            break;
+        }
+        g_free(l->text);
+        g_free(l);
+    }
 }
 
 /* ---- interrupts --------------------------------------------------------- */
@@ -857,7 +928,8 @@ static uint32_t qntb_conn_send_locked(QntbConn *c, uint32_t type,
 
     if (c->tx_bytes + total > QNTB_TX_LIMIT) {
         /* the peer has stopped reading: give up on it (SPEC Annex A) */
-        error_report("qntb: peer is not reading, dropping the link");
+        qntb_log(c->s, QNTB_LOG_ERROR,
+                 "qntb: peer is not reading, dropping the link");
         qntb_conn_drop_locked(c);
         return 0;
     }
@@ -1139,8 +1211,9 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
 
     if (!w.done) {
         /* SPEC Annex A: a peer that does not answer counts as lost. */
-        error_report("qntb: peer did not answer in %d ms, dropping the link",
-                     QNTB_CALL_TIMEOUT_MS);
+        qntb_log(s, QNTB_LOG_ERROR,
+                 "qntb: peer did not answer in %d ms, dropping the link",
+                 QNTB_CALL_TIMEOUT_MS);
         qntb_conn_drop(c);
         *code = QNTB_DMA_ERR_LINK;
         return false;
@@ -1311,8 +1384,11 @@ static void qntb_fast_fill(QntbState *s, uint8_t *va, uint64_t len)
     for (uint64_t o = 0; o < len; o += s->ff_size) {
         if (mmap(va + o, MIN(s->ff_size, len - o), PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_FIXED, s->ff_fd, 0) == MAP_FAILED) {
-            /* the peer's memory would stay reachable: never continue */
-            error_report("qntb: cannot unmap the peer's window: %s",
+            /*
+             * The peer's memory would stay reachable: never continue. Any
+             * thread may get here, so no error_report (see qntb_log).
+             */
+            error_printf("qntb: cannot unmap the peer's window: %s\n",
                          strerror(errno));
             abort();
         }
@@ -1366,8 +1442,8 @@ static void qntb_fast_apply(QntbPeer *p, unsigned i)
         }
         if (mmap(fm->va, fm->size, PROT_READ | PROT_WRITE,
                  MAP_SHARED | MAP_FIXED, fm->fd, fm->off) == MAP_FAILED) {
-            warn_report("qntb: cannot map the peer's window %u: %s; "
-                        "using the message path", i, strerror(errno));
+            qntb_log(s, QNTB_LOG_WARN, "qntb: cannot map the peer's window "
+                     "%u: %s; using the message path", i, strerror(errno));
             qntb_fast_fill(s, fm->va, fm->size);
             fm->granted = false;
             close(fm->fd);
@@ -2010,12 +2086,12 @@ static void qntb_hello_check(QntbConn *c, const QntbHello *h)
         /* SPEC §11: PEER_PRESENT stays 0, the link does not come up. */
         if (!p->cfg_mismatch) {
             if (s->fabric) {
-                warn_report("qntb: port %u: configuration of port %u differs "
-                            "(0x%x); its link stays down", s->port, p->port,
-                            diff);
+                qntb_log(s, QNTB_LOG_WARN, "qntb: port %u: configuration of "
+                         "port %u differs (0x%x); its link stays down",
+                         s->port, p->port, diff);
             } else {
-                warn_report("qntb: peer configuration differs; "
-                            "link stays down");
+                qntb_log(s, QNTB_LOG_WARN, "qntb: peer configuration "
+                         "differs; link stays down");
             }
         }
         p->cfg_mismatch = true;
@@ -2063,7 +2139,8 @@ static void G_GNUC_PRINTF(3, 4) qntb_refuse(QntbConn *c, QntbPeer *p,
         va_start(ap, fmt);
         why = g_strdup_vprintf(fmt, ap);
         va_end(ap);
-        warn_report("qntb: port %u: refusing a connection: %s", s->port, why);
+        qntb_log(s, QNTB_LOG_WARN, "qntb: port %u: refusing a connection: %s",
+                 s->port, why);
         *logged = true;
     }
     qemu_mutex_lock(&s->tx_lock);
@@ -2142,8 +2219,8 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
     qntb_conn_put(old);                 /* the peer's reference */
     qatomic_set(&c->bound, true);
     p->refuse_logged = false;
-    info_report("qntb: port %u: port %u connected%s", s->port, p->port,
-                old ? ", replacing its old connection" : "");
+    qntb_log(s, QNTB_LOG_INFO, "qntb: port %u: port %u connected%s", s->port,
+             p->port, old ? ", replacing its old connection" : "");
     qntb_peer_bind(p, c);
     qntb_hello_check(c, &h.h);
 }
@@ -2269,7 +2346,8 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
         goto out;                   /* bound by its first HELLO already */
     }
     if (s->fabric && m->type == QNTB_EV_DISCONNECTED) {
-        info_report("qntb: port %u: port %u disconnected", s->port, p->port);
+        qntb_log(s, QNTB_LOG_INFO, "qntb: port %u: port %u disconnected",
+                 s->port, p->port);
     }
     switch (m->type) {
     case QNTB_EV_CONNECTED:
@@ -2508,8 +2586,8 @@ static bool qntb_unbound_expired(QntbConn *c, int64_t now)
 {
     if (c->s->fabric && !qatomic_read(&c->bound) &&
         now - c->start_ms > QNTB_UNBOUND_MS) {
-        warn_report("qntb: port %u: no fabric HELLO within %d ms, closing "
-                    "the connection", c->s->port, QNTB_UNBOUND_MS);
+        qntb_log(c->s, QNTB_LOG_WARN, "qntb: port %u: no fabric HELLO within "
+                 "%d ms, closing the connection", c->s->port, QNTB_UNBOUND_MS);
         return true;
     }
     return false;
@@ -2530,8 +2608,8 @@ static bool qntb_keepalive(QntbConn *c)
         return false;
     }
     if (now - qatomic_read(&c->last_rx_ms) > QNTB_CALL_TIMEOUT_MS) {
-        warn_report("qntb: no sign of life from the peer for %d ms, "
-                    "dropping the link", QNTB_CALL_TIMEOUT_MS);
+        qntb_log(c->s, QNTB_LOG_WARN, "qntb: no sign of life from the peer "
+                 "for %d ms, dropping the link", QNTB_CALL_TIMEOUT_MS);
         return false;
     }
     return !qntb_unbound_expired(c, now);
@@ -4145,6 +4223,10 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
         return;
     }
 
+    qemu_mutex_init(&s->log_lock);
+    QSIMPLEQ_INIT(&s->log_q);
+    s->log_bh = qemu_bh_new_guarded(qntb_log_bh, s,
+                                    &DEVICE(s)->mem_reentrancy_guard);
     qemu_mutex_init(&s->lock);
     qemu_mutex_init(&s->tx_lock);
     qemu_mutex_init(&s->q_lock);
@@ -4224,6 +4306,8 @@ static void qntb_exit(PCIDevice *pd)
     timer_free(s->evt_lag_timer);
     qemu_bh_delete(s->irq_bh);
     qemu_bh_delete(s->fast_bh);
+    qntb_log_bh(s);                 /* no thread is left to queue more */
+    qemu_bh_delete(s->log_bh);
     qntb_fast_exit(s);
     g_free(s->dma_buf);
     migrate_del_blocker(&s->migration_blocker);
@@ -4236,6 +4320,7 @@ static void qntb_exit(PCIDevice *pd)
     qemu_mutex_destroy(&s->tx_lock);
     qemu_mutex_destroy(&s->lock);
     qemu_mutex_destroy(&s->fast_lock);
+    qemu_mutex_destroy(&s->log_lock);
 }
 
 static const Property qntb_properties[] = {
