@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/ntb.h>
 #include <linux/pci.h>
+#include <linux/ratelimit.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -59,6 +60,7 @@ struct qntb_dev {
 	u32 peer_cnt;			/* peers, indexed by pidx */
 	u32 peer_port[QNTB_MAX_PEERS];	/* port of each pidx, ascending */
 	u32 peer_gen[QNTB_MAX_PEERS];	/* PEER[pidx].LINK_GEN last seen by the ISR */
+	struct ratelimit_state link_rs[QNTB_MAX_PEERS];	/* link messages */
 	unsigned long force_down;	/* pidx bits reported down for one event */
 	spinlock_t peer_sel_lock;	/* PEER_SEL and the access it selects */
 
