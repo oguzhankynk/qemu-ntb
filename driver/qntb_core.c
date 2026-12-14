@@ -355,9 +355,11 @@ static int qntb_peer_spad_write(struct ntb_dev *ntb, int pidx, int sidx, u32 val
 /*
  * A fabric device owns one port of N. Its peers are the other ports in
  * ascending order: pidx is the rank of the peer's port. The masks have one
- * bit per pidx. Memory windows, peer scratchpads and peer doorbells reach
- * the peers through the same registers; windows are not there yet
- * (MW_COUNT reads 0), so mw_count() is 0 for every peer.
+ * bit per pidx. PEER_SEL selects the peer that the peer scratchpads reach.
+ * A peer doorbell write rings every peer whose link is up; clients split
+ * the bits among the ports (ntb_pingpong: bit = port number), so the
+ * device must have a doorbell bit for every port. Windows are not there
+ * yet (MW_COUNT reads 0), so mw_count() is 0 for every peer.
  */
 static bool qntb_pidx_valid(struct qntb_dev *q, int pidx)
 {
@@ -704,6 +706,12 @@ static int qntb_read_fabric_config(struct qntb_dev *q)
 	    q->peer_cnt != ports - 1) {
 		dev_err(&pdev->dev, "bad fabric configuration (port %u of %u, %u peers)\n",
 			q->port, ports, q->peer_cnt);
+		return -ENODEV;
+	}
+	/* One doorbell bit per port at least (contiguous mask, checked above) */
+	if (hweight64(q->db_valid) < ports) {
+		dev_err(&pdev->dev, "%u doorbells for %u ports\n",
+			(unsigned int)hweight64(q->db_valid), ports);
 		return -ENODEV;
 	}
 	for (i = 0; i < q->peer_cnt; i++) {
