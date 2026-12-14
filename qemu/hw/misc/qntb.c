@@ -354,6 +354,7 @@ struct QntbConn {
     int fd;                     /* the socket; closed after the tx thread ends */
     int want_port;              /* fabric: port we connected to, -1: accepted */
     bool bound;                 /* fabric: got a valid HELLO v3 (atomic) */
+    bool ended;                 /* its DISCONNECTED was applied (atomic) */
     int64_t start_ms;
     QemuThread tx_thread;
     /* under s->tx_lock */
@@ -2365,6 +2366,8 @@ out:
 
     if (m->type == QNTB_EV_DISCONNECTED) {
         qntb_fail_waiters(s, c->num);
+        /* bound and got_ack are final: the connector may look at them */
+        qatomic_store_release(&c->ended, true);
     }
 }
 
@@ -2799,8 +2802,11 @@ static void qntb_link_two_node(QntbState *s)
 
 /*
  * Fabric mode: connect to the lower port @port, again whenever the
- * connection ends. After a connection that was never bound (refused or
- * closed before its HELLO v3), wait QNTB_REFUSED_MS before the next try.
+ * connection ends. After a connection that did not complete the handshake
+ * (we did not bind it, or the peer did not acknowledge our HELLO: one of
+ * us refused it, or it ended early), wait QNTB_REFUSED_MS before the next
+ * try. That is decided once the apply thread has handled the connection's
+ * DISCONNECTED, after every message read before it, its HELLO included.
  */
 static void qntb_link_connect(QntbState *s, int port)
 {
@@ -2810,7 +2816,7 @@ static void qntb_link_connect(QntbState *s, int port)
     while (!qatomic_read(&s->stopping)) {
         int fd = qntb_connect(s, path);
         QntbConn *c;
-        bool bound;
+        bool done;
 
         if (fd < 0) {
             continue;
@@ -2820,9 +2826,15 @@ static void qntb_link_connect(QntbState *s, int port)
             break;
         }
         qntb_conn_run(c);
-        bound = qatomic_read(&c->bound);
+        while (!qatomic_load_acquire(&c->ended) &&
+               !qatomic_read(&s->stopping)) {
+            g_usleep(10 * 1000);
+        }
+        qemu_mutex_lock(&s->lock);
+        done = qatomic_read(&c->bound) && c->got_ack;
+        qemu_mutex_unlock(&s->lock);
         qntb_conn_put(c);
-        for (int t = 0; !bound && t < QNTB_REFUSED_MS / 100 &&
+        for (int t = 0; !done && t < QNTB_REFUSED_MS / 100 &&
              !qatomic_read(&s->stopping); t++) {
             g_usleep(100 * 1000);
         }
