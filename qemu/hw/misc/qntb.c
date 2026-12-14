@@ -2862,7 +2862,7 @@ static void qntb_link_listen(QntbState *s)
     while (!qatomic_read(&s->stopping)) {
         struct pollfd pfd = { .fd = s->listen_fd, .events = POLLIN };
         QntbConn *c;
-        int fd;
+        int fd, r;
 
         QLIST_FOREACH_SAFE(a, &list, next, next) {     /* reap ended ones */
             if (qatomic_read(&a->done)) {
@@ -2871,8 +2871,12 @@ static void qntb_link_listen(QntbState *s)
                 g_free(a);
             }
         }
-        /* wake up now and then to reap */
-        if (poll(&pfd, 1, QNTB_PING_MS) == 0) {
+        /* wake up now and then to reap; never block in accept4 */
+        r = poll(&pfd, 1, QNTB_PING_MS);
+        if (r < 0 && errno != EINTR) {
+            g_usleep(100 * 1000);
+        }
+        if (r <= 0) {
             continue;
         }
         fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
