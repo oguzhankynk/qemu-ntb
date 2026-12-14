@@ -95,6 +95,7 @@
 #include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/file.h>
+#include <poll.h>
 
 #include "qntb_hw.h"
 
@@ -2817,8 +2818,9 @@ static void qntb_link_listen(QntbState *s)
     QntbAccepted *a, *next;
 
     while (!qatomic_read(&s->stopping)) {
-        int fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        struct pollfd pfd = { .fd = s->listen_fd, .events = POLLIN };
         QntbConn *c;
+        int fd;
 
         QLIST_FOREACH_SAFE(a, &list, next, next) {     /* reap ended ones */
             if (qatomic_read(&a->done)) {
@@ -2827,6 +2829,11 @@ static void qntb_link_listen(QntbState *s)
                 g_free(a);
             }
         }
+        /* wake up now and then to reap */
+        if (poll(&pfd, 1, QNTB_PING_MS) == 0) {
+            continue;
+        }
+        fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (fd < 0) {
             if (!qatomic_read(&s->stopping)) {
                 g_usleep(100 * 1000);
