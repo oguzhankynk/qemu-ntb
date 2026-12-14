@@ -9,12 +9,14 @@
 
 #define QNTB_PCI_VENDOR_ID      0x1af4
 #define QNTB_PCI_DEVICE_ID      0x10f0
+#define QNTB_PCI_DEVICE_ID_FABRIC 0x10f1  /* fabric mode (multi-port) */
 #define QNTB_PCI_SUBSYS_VENDOR  0x1af4
 #define QNTB_PCI_SUBSYS_ID      0x1100
 #define QNTB_PCI_CLASS          0x068000
 
 #define QNTB_MAGIC              0x42544E51u   /* "QNTB" little-endian */
 #define QNTB_VERSION            0x00000003u   /* 0.3 */
+#define QNTB_VERSION_FABRIC     0x00000004u   /* 0.4, fabric mode */
 #define QNTB_RESET_KEY          0x52535421u
 
 /* BARs */
@@ -58,6 +60,24 @@
 #define QNTB_REG_SPAD           0x400
 #define QNTB_REG_PEER_SPAD      0x600
 
+/*
+ * Fabric mode only (QNTB_FEAT_FABRIC); in two-node mode 0x800 and up is
+ * reserved (reads 0, writes ignored). Masks: bit i = peer index i, the
+ * rank of the peer's port among the ports other than PORT.
+ */
+#define QNTB_REG_PORT           0x800   /* own port */
+#define QNTB_REG_PEER_SEL       0x804   /* RW: peer index for PEER_SPAD */
+#define QNTB_REG_PORTS          0x808   /* ports in the fabric */
+#define QNTB_REG_PEER_COUNT     0x80C   /* PORTS - 1 */
+#define QNTB_REG_LINK_UP_MASK   0x810
+#define QNTB_REG_PRESENT_MASK   0x814
+#define QNTB_REG_ENABLED_MASK   0x818
+#define QNTB_REG_MISMATCH_MASK  0x81C
+#define QNTB_REG_PEER_LINK_CHG  0x820   /* W1C: the peer's UP changed */
+#define QNTB_REG_PEER_DROP_MASK 0x824   /* W1C: per-peer PEER_DROP */
+#define QNTB_REG_PEER_BASE      0x900   /* PEER[i] */
+#define QNTB_REG_PEER_STRIDE    0x10
+
 /* MW block (offset from QNTB_REG_MW_BASE + i * QNTB_REG_MW_STRIDE) */
 #define QNTB_MW_BAR             0x00
 #define QNTB_MW_FLAGS           0x04
@@ -68,6 +88,16 @@
 #define QNTB_MW_XLAT_SIZE       0x20    /* LO, HI */
 #define QNTB_MW_XLAT_CTRL       0x28
 #define QNTB_MW_XLAT_STATUS     0x2C
+
+/* PEER block (offset from QNTB_REG_PEER_BASE + i * QNTB_REG_PEER_STRIDE) */
+#define QNTB_PEER_PORT          0x00    /* the peer's port */
+#define QNTB_PEER_LINK_GEN      0x04    /* changes of this peer's UP */
+#define QNTB_PEER_CFG           0x08    /* QNTB_PEER_CFG_*: what differs */
+
+/* PEER_CFG */
+#define QNTB_PEER_CFG_MW        (1u << 0)
+#define QNTB_PEER_CFG_SPADS     (1u << 1)
+#define QNTB_PEER_CFG_DOORBELLS (1u << 2)
 
 /* DMA block (offset from QNTB_REG_DMA_BASE + c * QNTB_REG_DMA_STRIDE) */
 #define QNTB_DMA_RING_BASE      0x00    /* LO, HI */
@@ -84,6 +114,7 @@
 #define QNTB_FEAT_DMA           (1u << 2)
 #define QNTB_FEAT_MSG           (1u << 3)
 #define QNTB_FEAT_MSI_FWD       (1u << 4)
+#define QNTB_FEAT_FABRIC        (1u << 5)   /* multi-port, VERSION 0.4 */
 
 /* DEV_STATUS */
 #define QNTB_DEV_BAD_ACCESS     (1u << 0)
