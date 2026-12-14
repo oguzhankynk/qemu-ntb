@@ -105,9 +105,16 @@ Earlier boots log to `out/logs/vm-<vm>-boot<n>.log`.
 `sync/<vm>.cycle` works as `.kill`, but the harness first starts the VM
 and kills it again once for every delay in `KILL_DELAYS` (seconds after
 its device listens on the fabric), so it dies while it connects.
-`sync/<vm>.replace` stops the QEMU (SIGSTOP, its sockets stay open) and
-starts the VM again at once, so a lower port replaces a connection that
-is still live; the stopped QEMU is killed `REPLACE_KILL_S` seconds later.
+`sync/<vm>.replace` starts the VM again while its old QEMU still runs, at
+first behind a symlink to an empty fabric directory, so the new device can
+start as slowly as it needs. Then the harness stops the old QEMU (SIGSTOP,
+its sockets stay open), moves the new device's socket into the fabric
+directory and points the symlink there, so a lower port replaces a
+connection that is still live. The old lock file is removed, which
+defeats the duplicate-port check on purpose. The VM must not be port 0;
+the stopped QEMU is killed `REPLACE_KILL_S` seconds later.
+`sync/<vm>.stop` stops the QEMU (SIGSTOP; `sync/<vm>.paused` follows) and
+`sync/<vm>.cont` lets it run again (`sync/<vm>.resumed`).
 The run fails if a QEMU log shows an assertion failure or a sanitizer
 error.
 
@@ -126,6 +133,33 @@ it to its clients when the up event comes (the record must still show the
 victim's bit down and up, and dmesg "link down and up").
 `TEST_ARGS="<vm> replace"` restarts the VM through `.replace`, and
 `TEST_ARGS="<vm> cycle"` through `.cycle`; the other VMs check the same.
+At the end every VM writes and reads back a slot in each peer's
+scratchpads and rings a peer doorbell that must reach all peers.
+
+`tests/f2-tool.sh` checks scratchpads and doorbells with `ntb_tool` for every
+ordered pair of ports: a VM writes each peer's scratchpads through
+`peer<pidx>/spad`, reads them back from that peer, and the peer finds them
+in its own; a peer doorbell reaches every peer whose link is up, never the
+sender. A peer whose link is down reads all ones at once and gets neither
+scratchpad writes nor doorbells, not even after it comes back. Doorbell
+bits pending when the driver is removed are gone after it is loaded again.
+The peer scratchpad ops return all ones or -EINVAL for a bad index
+(`ntb_linkrec`'s `badidx` file).
+
+`tests/f3-pingpong.sh` runs the stock `ntb_pingpong` on every port: each port
+pings the next higher port (the highest the lowest) through peer
+scratchpad 0 and doorbell `BIT(port)`. Every port's count must advance,
+every port must ping only its next port, and when the last port leaves, the
+ring closes over the others. `TEST_ARGS` sets the run time in seconds
+(default 10).
+
+`tests/f6-stall.sh` (four VMs) stops the last VM with `.stop` while the
+others run `ntb_tool` traffic among themselves. Peer doorbells go to every
+peer whose link is up, so a register read after one waits for the stopped
+peer too, until its connection times out (about 2 s). The test logs every
+operation slower than 50 ms and checks that the worst one stays near that
+bound, that the stopped peer's link goes down and nothing is slow after
+that, and that the VM comes back after `.cont`.
 
 ## Writing a test
 
