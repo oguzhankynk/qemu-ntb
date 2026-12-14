@@ -63,6 +63,7 @@ build (`third_party/build/linux-kasan`) is used for upstream bug reports.
 | `run-reconnect.sh` | two VMs; B is killed and restarted |
 | `run-stall.sh` | two VMs; B is stopped and continued |
 | `run-mesh.sh <n>` | n VMs (2 to 6), an NTB link between every two |
+| `run-fabric.sh <n>` | n VMs (2 to 8), one fabric-mode device each, all on one fabric (QEMU device only) |
 
 Shared logic is in `scripts/lib-harness.sh`. A single test:
 `NTB_IMPL=qemu scripts/run-pair.sh tests/p2-basic.sh`. The guests run the
@@ -88,6 +89,24 @@ with both implementations, and with four VMs.
 This is how an NTB switch with one device per peer, or a set of two-port
 NTB cards, looks to a node. [ntb-lab](https://github.com/oguzhankynk/ntb-lab)
 runs its mesh tests (shared memory, pushseg, gridlane) on it.
+
+### A fabric of VMs
+
+`scripts/run-fabric.sh 3 tests/f1-ports.sh` starts VMs a, b and c, each with
+one QEMU device in fabric mode: one port of a three-port fabric (a is port
+0, b port 1, c port 2), with the peers seen through the Linux multi-port NTB
+API (`pidx` 0 and 1). `out/share/fabric.txt` lists the VMs in port order and
+`TEST_ARGS` is passed to the test in `out/share/test-args`. The VMs also
+share a virtio-net network as in the mesh (`CTRL_NET=0` leaves it out).
+A guest can have another VM restarted: it creates `sync/<vm>.kill`, the
+harness kills that QEMU and creates `sync/<vm>.killed`, and starts it again
+once `sync/<vm>.restart` exists; `sync/<vm>.boot` holds the boot number.
+Earlier boots log to `out/logs/vm-<vm>-boot<n>.log`.
+
+`tests/f1-ports.sh` checks the port numbers through `ntb_tool`, that every
+peer link comes up, and that when one VM (`TEST_ARGS`, default b) is killed
+and started again, the other VMs see only that peer's link go down and come
+back. Run it with three and four VMs, and with `FAST_MW=off`.
 
 ## Writing a test
 
