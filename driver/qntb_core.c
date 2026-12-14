@@ -888,13 +888,19 @@ static void qntb_remove(struct pci_dev *pdev)
 	qntb_dma_remove(q);	/* clients have released their channels */
 	/* No interrupts past this point: mask, flush, then free handlers. */
 	qntb_mask_all(q);
-	/* Fabric: doorbell bits of other ports stay set while masked (clear them). */
-	if (q->fabric)
-		qw64_db(q, QNTB_REG_DB_STATUS, q->db_valid);
 	qntb_barrier(q);
 	qntb_free_irqs(q, q->db_vec_count);
 	qntb_dma_kill(q);	/* no ISR can schedule a tasklet now */
 	qntb_stop(q);
+	/*
+	 * Fabric: doorbell bits of other ports stay set while masked. Clear them
+	 * last, once the link is disabled: peers stop ringing a port whose link
+	 * is down, and the next probe's reset clears them anyway.
+	 */
+	if (q->fabric) {
+		qw64_db(q, QNTB_REG_DB_STATUS, q->db_valid);
+		qntb_barrier(q);
+	}
 	cancel_work_sync(&q->dead_work);
 	pci_clear_master(pdev);
 }
