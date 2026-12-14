@@ -9,7 +9,9 @@
 # of link events, the victim's bit goes 1 -> 0 -> 1 after the first full
 # mask and no other bit is ever 0 again. The restarted VM sees all peers
 # up again. Afterwards ntb_tool checks the ports (own port, the peers'
-# ports in pidx order: the other ports, ascending) and that its files work.
+# ports in pidx order: the other ports, ascending), that every peer's
+# scratchpad can be written and read back, and that a peer doorbell
+# reaches every peer.
 # TEST_ARGS="<vm> replace": the harness stops that VM's QEMU and starts it
 # again while the others still hold its old connections, so a new HELLO
 # replaces a live connection. TEST_ARGS="<vm> cycle": before the VM comes
@@ -196,16 +198,41 @@ done
 want=$((0x5e00 + P))
 echo $want > $D/spad0
 [ $(($(cat $D/spad0))) = $want ] && pass "spad0" || fail "spad0: $(cat $D/spad0), want $want"
-# Peer scratchpads (PEER_SEL) and peer doorbells: the device does not carry
-# them yet in fabric mode, so only the driver paths run; values unchecked
-ok=1
+# ntb_linkrec disabled the link on remove
+echo Y > $D/link
 i=0; while [ $i -lt $NP ]; do
-    { echo $want > $D/peer$i/spad0 && cat $D/peer$i/spad0 > /dev/null; } || ok=0
+    timeout 60 sh -c "echo Y > $D/peer$i/link_event" || fail "ntb_tool: peer$i link not up"
     i=$((i + 1))
 done
-echo "s 0x1" > $D/peer_db || ok=0
-[ $ok = 1 ] && skip "peer spad and peer doorbell (device path not there yet; writes accepted)" ||
-    fail "peer spad or peer doorbell access"
+barrier toolup
+# Peer scratchpads (PEER_SEL): this VM writes its slot 1 + P in every
+# peer's scratchpads and reads it back from that peer. Peer doorbells:
+# bit 8 + P reaches every peer. Reading db afterwards is a BAR0 read, so
+# the posted writes have arrived when this VM reaches the barrier.
+i=0; while [ $i -lt $NP ]; do
+    q=$(port_of $i); v=$((0x5f00 + P * 16 + q))
+    echo $v > $D/peer$i/spad$((1 + P)) || fail "peer$i spad$((1 + P)) write"
+    r=$(($(cat $D/peer$i/spad$((1 + P)))))
+    [ "$r" = $v ] && pass "peer$i (port $q) spad$((1 + P)) read back" ||
+        fail "peer$i (port $q) spad$((1 + P)): $r, want $v"
+    i=$((i + 1))
+done
+echo "s $((1 << (8 + P)))" > $D/peer_db || fail "peer_db write"
+cat $D/db > /dev/null
+barrier peers
+dbwant=0
+i=0; while [ $i -lt $NP ]; do
+    q=$(port_of $i); v=$((0x5f00 + q * 16 + P))
+    r=$(($(cat $D/spad$((1 + q)))))
+    [ "$r" = $v ] && pass "spad$((1 + q)) written by port $q" ||
+        fail "spad$((1 + q)): $r, want $v from port $q"
+    dbwant=$((dbwant | (1 << (8 + q))))
+    i=$((i + 1))
+done
+db=$(($(cat $D/db) & 0xff00))
+[ $db = $dbwant ] && pass "doorbells of all peers: $(printf %#x $db)" ||
+    fail "doorbells $(printf %#x $db), want $(printf %#x $dbwant)"
+echo "c $db" > $D/db
 barrier done
 # A disabled local link reports every peer down at once
 echo Y > $D/link
