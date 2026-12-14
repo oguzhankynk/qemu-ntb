@@ -1,3 +1,4 @@
 obj-m += qntb_dmatest.o
 ccflags-y += -I$(src)/../../include
 obj-m += qntb_dmaclient.o
+obj-m += ntb_linkrec.o

@@ -111,10 +111,15 @@ is still live; the stopped QEMU is killed `REPLACE_KILL_S` seconds later.
 The run fails if a QEMU log shows an assertion failure or a sanitizer
 error.
 
-`tests/f1-ports.sh` checks the port numbers through `ntb_tool`, that every
-peer link comes up, and that when one VM (`TEST_ARGS`, default b) is killed
-and started again, the other VMs see only that peer's link go down and come
-back. Run it with three and four VMs, and with `FAST_MW=off`.
+`tests/f1-ports.sh` checks that every peer link comes up, and that when one
+VM (`TEST_ARGS`, default b) is killed and started again, the other VMs see
+only that peer's link go down and come back. What a client sees is taken
+from `tests/kmod/ntb_linkrec`, an NTB client that records the link mask
+`ntb_link_is_up()` gives inside every link event callback (in
+`/sys/kernel/debug/ntb_linkrec/<device>/record`), so even a down that a
+client sees only for one callback counts. Then `ntb_tool` checks the port
+numbers. Build `tests/kmod` first (`make -C tests/kmod`). Run it with three
+and four VMs, and with `FAST_MW=off`.
 `TEST_ARGS="<vm> replace"` restarts the VM through `.replace`, and
 `TEST_ARGS="<vm> cycle"` through `.cycle`; the other VMs check the same.
 

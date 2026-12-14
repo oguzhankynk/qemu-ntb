@@ -1,11 +1,15 @@
 #!/bin/sh
 # Fabric ports and per-peer link (runs under scripts/run-fabric.sh).
-# Each VM loads ntb_hw_qntb and ntb_tool and checks through ntb_tool's
-# debugfs files: its own port, the peers' ports in pidx order (the other
-# ports, ascending), all peer links down before link enable and up after.
-# Then one VM (TEST_ARGS, default b) is killed and started again: on every
-# other VM only that peer's link goes down and comes back, the other peers
-# stay up the whole time, and the restarted VM sees all peers up again.
+# Needs tests/kmod built (ntb_linkrec).
+# Each VM loads ntb_hw_qntb and the ntb_linkrec client, which records the
+# peer link mask that a client gets from ntb_link_is_up() at every link
+# event. All peer links are down before link enable and up after. Then one
+# VM (TEST_ARGS, default b) is killed and started again. On every other VM
+# a client saw only that peer's link go down and come back: in the record
+# of link events, the victim's bit goes 1 -> 0 -> 1 after the first full
+# mask and no other bit is ever 0 again. The restarted VM sees all peers
+# up again. Afterwards ntb_tool checks the ports (own port, the peers'
+# ports in pidx order: the other ports, ascending) and that its files work.
 # TEST_ARGS="<vm> replace": the harness stops that VM's QEMU and starts it
 # again while the others still hold its old connections, so a new HELLO
 # replaces a live connection. TEST_ARGS="<vm> cycle": before the VM comes
@@ -26,9 +30,10 @@ barrier() {
 }
 
 ALL=$(cat $SHARE/fabric.txt)
-# TEST_ARGS: "<victim> [flap|replace|cycle]". flap: run with QNTB_OPTS=drop-link-down=on,
-# so the device raises no event for the down; the driver must then report
-# the down itself when the up event comes (dmesg "link down and up").
+# TEST_ARGS: "<victim> [flap|replace|cycle]". flap: run with
+# QNTB_OPTS=drop-link-down=on, so the device raises no event for the down;
+# the driver must then report the down itself when the up event comes, and
+# the client must see it (record; dmesg "link down and up").
 read -r VICTIM MODE < $SHARE/test-args; VICTIM=${VICTIM:-b}
 BOOT=$(cat $SYNC/$ME.boot)
 N=0; P=-1; VP=-1
@@ -48,32 +53,25 @@ for v in $ALL; do [ "$v" != "$VICTIM" ] && [ -z "$COORD" ] && COORD=$v; done
 if [ "$BOOT" = 1 ]; then : > "$RES"; else FAILS=$(grep -c '^FAIL' "$RES"); fi
 log "fabric: $ME port $P of $N, boot $BOOT, victim $VICTIM (port $VP)"
 
-modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && modprobe ntb_tool || fail "modules"
+modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && insmod $SHARE/ntb_linkrec.ko || fail "modules"
 dmesg | grep -q "fabric port $P of $N:" && pass "probe: fabric port $P of $N" ||
     fail "probe line: $(dmesg | grep ntb_hw_qntb | tail -n 3)"
-DIRS=$(ls -d /sys/kernel/debug/ntb_tool/* 2>/dev/null)
+DIRS=$(ls -d /sys/kernel/debug/ntb_linkrec/* 2>/dev/null)
 [ "$(echo $DIRS | wc -w)" = 1 ] && pass "one NTB device" || fail "NTB devices: $DIRS"
-D=$(echo $DIRS | cut -d' ' -f1)
+LR=$(echo $DIRS | cut -d' ' -f1)
 
-# Ports: own port, and the peers' ports dense and ascending in pidx order
-[ "$(cat $D/port)" = "$P" ] && pass "port $P" || fail "port: $(cat $D/port), want $P"
-n=$(ls -d $D/peer[0-9]* | wc -l)
-[ "$n" = "$NP" ] && pass "$NP peers" || fail "$n peers, want $NP"
-ports=""; want=""
-i=0; while [ $i -lt $NP ]; do
-    ports="$ports $(cat $D/peer$i/port)"; want="$want $(port_of $i)"; i=$((i + 1))
-done
-[ "$ports" = "$want" ] && pass "peer ports in pidx order:$ports" || fail "peer ports:$ports, want$want"
-
-links() { s=""; i=0; while [ $i -lt $NP ]; do read -r l < $D/peer$i/link; s="$s$l"; i=$((i + 1)); done; echo "$s"; }
+links() { cat $LR/link; }
 ALLN=$(i=0; while [ $i -lt $NP ]; do printf N; i=$((i + 1)); done)
 ALLY=$(i=0; while [ $i -lt $NP ]; do printf Y; i=$((i + 1)); done)
+FULL=$(((1 << NP) - 1))
+# wait_link <pidx> <Y|N> <seconds>
+wait_link() { w=0; while [ "$(links | cut -c$(($1 + 1)))" != "$2" ]; do w=$((w + 1)); [ $w -gt $(($3 * 10)) ] && return 1; sleep 0.1; done; }
 [ "$(links)" = "$ALLN" ] && pass "all links down before link enable" || fail "links before enable: $(links)"
 
 [ "$BOOT" = 1 ] && barrier loaded
-echo Y > $D/link
+echo Y > $LR/link
 i=0; while [ $i -lt $NP ]; do
-    timeout 60 sh -c "echo Y > $D/peer$i/link_event" || fail "peer$i (port $(port_of $i)) link not up"
+    wait_link $i Y 60 || fail "peer$i (port $(port_of $i)) link not up"
     i=$((i + 1))
 done
 [ "$(links)" = "$ALLY" ] && pass "link mask full: $(links)" || fail "links: $(links), want $ALLY"
@@ -89,6 +87,29 @@ monitor() {
     done
 }
 
+# The record of link events from the first full mask on: per pidx the bit
+# at each event, repeats folded ("101": up, down, up again).
+record_cols() {
+    cat $LR/record > /tmp/rec.all
+    grep -q 'not recorded' /tmp/rec.all && fail "link event record overflowed"
+    grep -v 'not recorded' /tmp/rec.all > /tmp/rec
+    seen=""; cols=""
+    i=0; while [ $i -lt $NP ]; do eval "col$i="; i=$((i + 1)); done
+    while read -r n m; do
+        m=$((0x$m))
+        [ -z "$seen" ] && [ $m != $FULL ] && continue
+        seen=1
+        i=0; while [ $i -lt $NP ]; do
+            b=$(((m >> i) & 1))
+            eval "c=\$col$i"
+            [ "${c#"${c%?}"}" != "$b" ] && eval "col$i=\$c\$b"
+            i=$((i + 1))
+        done
+    done < /tmp/rec
+    log "link events: $(wc -l < /tmp/rec), masks: $(cut -d' ' -f2 /tmp/rec | tr '\n' ' ')"
+    [ -n "$seen" ] || fail "record: no event with all peers up"
+}
+
 if [ "$ME" = "$VICTIM" ] && [ "$BOOT" = 1 ]; then
     barrier up
     case "$MODE" in replace|cycle) touch $SYNC/$ME.$MODE ;; *) touch $SYNC/$ME.kill ;; esac
@@ -101,13 +122,8 @@ if [ "$ME" != "$VICTIM" ]; then
     MON=$!
     barrier up
     VI=$(pidx_of $VP)
-    if [ "$MODE" = flap ]; then
-        # no event for the down: poll
-        i=0; while [ "$(cat $D/peer$VI/link)" = Y ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
-        [ "$(cat $D/peer$VI/link)" = N ]
-    else
-        timeout 60 sh -c "echo N > $D/peer$VI/link_event"
-    fi && pass "peer$VI ($VICTIM) link down after the kill" || fail "peer$VI ($VICTIM) link did not go down"
+    wait_link $VI N 60 && pass "peer$VI ($VICTIM) link down after the kill" ||
+        fail "peer$VI ($VICTIM) link did not go down"
     touch $SYNC/$ME.down
     # replace: the harness starts the VM again by itself
     if [ "$ME" = "$COORD" ] && [ "$MODE" != replace ]; then
@@ -116,17 +132,27 @@ if [ "$ME" != "$VICTIM" ]; then
         done
         touch $SYNC/$VICTIM.restart
     fi
-    timeout 180 sh -c "echo Y > $D/peer$VI/link_event" &&
-        pass "peer$VI ($VICTIM) link up again" || fail "peer$VI ($VICTIM) link did not come back"
+    wait_link $VI Y 180 && pass "peer$VI ($VICTIM) link up again" ||
+        fail "peer$VI ($VICTIM) link did not come back"
     sleep 0.2
     touch /tmp/mon.stop; wait $MON
     log "link history (pidx 0..$((NP - 1))): $(tr '\n' ' ' < /tmp/mon.log)"
-    # Every other pidx stays Y the whole time; pidx VI goes N and ends Y
+    # What a client saw at the link events: pidx VI went down and came
+    # back, every other pidx stayed up
+    record_cols
+    i=0; while [ $i -lt $NP ]; do
+        eval "c=\$col$i"
+        if [ $i = "$VI" ]; then
+            case "$c" in 10*1) pass "client saw peer$i down then up ($c)" ;; *) fail "client saw peer$i as $c" ;; esac
+        else
+            [ "$c" = 1 ] && pass "client saw peer$i up throughout" || fail "client saw peer$i as $c"
+        fi
+        i=$((i + 1))
+    done
+    # The 50 ms watch outside the callbacks agrees where it can see
     i=0; while [ $i -lt $NP ]; do
         col=$(cut -c$((i + 1)) /tmp/mon.log | tr -d '\n')
-        if [ $i = "$VI" ]; then
-            case "$col" in YN*Y) pass "peer$i: down then up ($col)" ;; *) fail "peer$i history $col" ;; esac
-        else
+        if [ $i != "$VI" ]; then
             case "$col" in *N*) fail "peer$i went down ($col)" ;; *) pass "peer$i stayed up" ;; esac
         fi
         i=$((i + 1))
@@ -142,10 +168,30 @@ if [ "$ME" != "$VICTIM" ]; then
     fi
     [ "$(links)" = "$ALLY" ] && pass "link mask full again" || fail "links after restart: $(links)"
 else
-    pass "restarted: all peers up again"
+    # restarted: since all its peers were up, none went down
+    record_cols
+    i=0; while [ $i -lt $NP ]; do
+        eval "c=\$col$i"
+        [ "$c" = 1 ] && pass "restarted: client saw peer$i up throughout" || fail "restarted: client saw peer$i as $c"
+        i=$((i + 1))
+    done
 fi
+# Nobody takes a link down before every VM has looked at its record
+barrier checked
+rmmod ntb_linkrec || fail "rmmod ntb_linkrec"
 
-# ntb_tool keeps working: the local scratchpads
+# ntb_tool: ports, and its files keep working
+modprobe ntb_tool || fail "modprobe ntb_tool"
+DIRS=$(ls -d /sys/kernel/debug/ntb_tool/* 2>/dev/null)
+D=$(echo $DIRS | cut -d' ' -f1)
+[ "$(cat $D/port)" = "$P" ] && pass "port $P" || fail "port: $(cat $D/port), want $P"
+n=$(ls -d $D/peer[0-9]* | wc -l)
+[ "$n" = "$NP" ] && pass "$NP peers" || fail "$n peers, want $NP"
+ports=""; want=""
+i=0; while [ $i -lt $NP ]; do
+    ports="$ports $(cat $D/peer$i/port)"; want="$want $(port_of $i)"; i=$((i + 1))
+done
+[ "$ports" = "$want" ] && pass "peer ports in pidx order:$ports" || fail "peer ports:$ports, want$want"
 want=$((0x5e00 + P))
 echo $want > $D/spad0
 [ $(($(cat $D/spad0))) = $want ] && pass "spad0" || fail "spad0: $(cat $D/spad0), want $want"
@@ -158,7 +204,9 @@ done
 echo "s 0x1" > $D/peer_db && pass "peer spad and peer doorbell writes" || fail "peer_db write"
 barrier done
 # A disabled local link reports every peer down at once
+echo Y > $D/link
 echo N > $D/link
-[ "$(links)" = "$ALLN" ] && pass "all links down after link disable" || fail "links after disable: $(links)"
+[ "$(cat $D/peer*/link | tr -d '\n')" = "$ALLN" ] && pass "all links down after link disable" ||
+    fail "links after disable: $(cat $D/peer*/link | tr -d '\n')"
 rmmod ntb_tool && rmmod ntb_hw_qntb && pass "modules removed" || fail "rmmod"
 log "RESULT: $FAILS failures"
