@@ -587,9 +587,11 @@ static void qntb_fabric_report_link(struct qntb_dev *q)
 			continue;
 		if (gen - old >= 2 || !(gen & 1))
 			down |= BIT(i);
-		dev_info(&q->ntb.pdev->dev, "peer %d (port %u): link %s\n",
-			 i, q->peer_port[i], !(gen & 1) ? "down" :
-			 gen - old >= 2 ? "down and up" : "up");
+		/* hardirq: a flapping peer must not flood the console */
+		dev_info_ratelimited(&q->ntb.pdev->dev,
+				     "peer %d (port %u): link %s\n",
+				     i, q->peer_port[i], !(gen & 1) ? "down" :
+				     gen - old >= 2 ? "down and up" : "up");
 		q->peer_gen[i] = gen;
 	}
 	if (down) {
