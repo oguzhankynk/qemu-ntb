@@ -71,6 +71,7 @@ test through `qntb.autorun` and synchronise through files in
 `out/share/result-{a,b}.txt`. `P3_MIB` and `TRANSPORT_PARAMS` are passed to
 the p3 test. `QNTB_OPTS` (QEMU device) and `NTBD_OPTS` (`ntbd`) pass extra
 device options, e.g. `QNTB_OPTS=doorbells=64 NTBD_OPTS=--doorbells=64`.
+`QEMU_BIN` runs another QEMU binary, such as a build with sanitizers.
 
 ### A mesh of VMs
 
