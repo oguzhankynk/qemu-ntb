@@ -109,7 +109,8 @@ record_cols() {
             i=$((i + 1))
         done
     done < /tmp/rec
-    log "link events: $(wc -l < /tmp/rec), masks: $(cut -d' ' -f2 /tmp/rec | tr '\n' ' ')"
+    cols=""; i=0; while [ $i -lt $NP ]; do eval "cols=\"\$cols \$col$i\""; i=$((i + 1)); done
+    log "link events: $(wc -l < /tmp/rec), per pidx from the first full mask:$cols"
     [ -n "$seen" ] || fail "record: no event with all peers up"
 }
 
@@ -146,7 +147,9 @@ if [ "$ME" != "$VICTIM" ]; then
     i=0; while [ $i -lt $NP ]; do
         eval "c=\$col$i"
         if [ $i = "$VI" ]; then
-            case "$c" in 10*1) pass "client saw peer$i down then up ($c)" ;; *) fail "client saw peer$i as $c" ;; esac
+            # one kill, replace or flap: exactly one down
+            [ "$c" = 101 ] && pass "client saw peer$i down then up once ($c)" ||
+                fail "client saw peer$i as $c, want 101"
         else
             [ "$c" = 1 ] && pass "client saw peer$i up throughout" || fail "client saw peer$i as $c"
         fi
@@ -160,14 +163,19 @@ if [ "$ME" != "$VICTIM" ]; then
         fi
         i=$((i + 1))
     done
-    # The driver logs each peer's change: only the victim's peer went down
-    downs=$(dmesg | grep -c "ntb_hw_qntb.*: peer .* link down")
-    vdowns=$(dmesg | grep -c "ntb_hw_qntb.*: peer $VI (port $VP): link down")
-    [ "$vdowns" -ge 1 ] && [ "$downs" = "$vdowns" ] && pass "dmesg: link down only for peer$VI ($vdowns)" ||
-        fail "dmesg: $downs link down lines, $vdowns for peer$VI"
-    if [ "$MODE" = flap ]; then
-        dmesg | grep -q "ntb_hw_qntb.*: peer $VI (port $VP): link down and up" &&
-            pass "dmesg: down reported with the up event" || fail "dmesg: no 'link down and up' for peer$VI"
+    # The driver logs each peer's change: only the victim's peer went down.
+    # Its lines are rate-limited per peer; should one be left out, skip.
+    if dmesg | grep -q "qntb.*callbacks suppressed"; then
+        skip "dmesg link lines: some were rate-limited"
+    else
+        downs=$(dmesg | grep -c "ntb_hw_qntb.*: peer .* link down")
+        vdowns=$(dmesg | grep -c "ntb_hw_qntb.*: peer $VI (port $VP): link down")
+        [ "$vdowns" -ge 1 ] && [ "$downs" = "$vdowns" ] && pass "dmesg: link down only for peer$VI ($vdowns)" ||
+            fail "dmesg: $downs link down lines, $vdowns for peer$VI"
+        if [ "$MODE" = flap ]; then
+            dmesg | grep -q "ntb_hw_qntb.*: peer $VI (port $VP): link down and up" &&
+                pass "dmesg: down reported with the up event" || fail "dmesg: no 'link down and up' for peer$VI"
+        fi
     fi
     [ "$(links)" = "$ALLY" ] && pass "link mask full again" || fail "links after restart: $(links)"
 else
