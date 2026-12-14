@@ -102,11 +102,21 @@ A guest can have another VM restarted: it creates `sync/<vm>.kill`, the
 harness kills that QEMU and creates `sync/<vm>.killed`, and starts it again
 once `sync/<vm>.restart` exists; `sync/<vm>.boot` holds the boot number.
 Earlier boots log to `out/logs/vm-<vm>-boot<n>.log`.
+`sync/<vm>.cycle` works as `.kill`, but the harness first starts the VM
+and kills it again once for every delay in `KILL_DELAYS` (seconds after
+its device listens on the fabric), so it dies while it connects.
+`sync/<vm>.replace` stops the QEMU (SIGSTOP, its sockets stay open) and
+starts the VM again at once, so a lower port replaces a connection that
+is still live; the stopped QEMU is killed `REPLACE_KILL_S` seconds later.
+The run fails if a QEMU log shows an assertion failure or a sanitizer
+error.
 
 `tests/f1-ports.sh` checks the port numbers through `ntb_tool`, that every
 peer link comes up, and that when one VM (`TEST_ARGS`, default b) is killed
 and started again, the other VMs see only that peer's link go down and come
 back. Run it with three and four VMs, and with `FAST_MW=off`.
+`TEST_ARGS="<vm> replace"` restarts the VM through `.replace`, and
+`TEST_ARGS="<vm> cycle"` through `.cycle`; the other VMs check the same.
 
 ## Writing a test
 

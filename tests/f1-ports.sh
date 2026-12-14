@@ -6,6 +6,11 @@
 # Then one VM (TEST_ARGS, default b) is killed and started again: on every
 # other VM only that peer's link goes down and comes back, the other peers
 # stay up the whole time, and the restarted VM sees all peers up again.
+# TEST_ARGS="<vm> replace": the harness stops that VM's QEMU and starts it
+# again while the others still hold its old connections, so a new HELLO
+# replaces a live connection. TEST_ARGS="<vm> cycle": before the VM comes
+# up again, the harness kills it several times right after its device
+# connects (run-fabric.sh, KILL_DELAYS).
 ME="$1"
 SHARE=/mnt/share
 SYNC=$SHARE/sync
@@ -21,7 +26,7 @@ barrier() {
 }
 
 ALL=$(cat $SHARE/fabric.txt)
-# TEST_ARGS: "<victim> [flap]". flap: run with QNTB_OPTS=drop-link-down=on,
+# TEST_ARGS: "<victim> [flap|replace|cycle]". flap: run with QNTB_OPTS=drop-link-down=on,
 # so the device raises no event for the down; the driver must then report
 # the down itself when the up event comes (dmesg "link down and up").
 read -r VICTIM MODE < $SHARE/test-args; VICTIM=${VICTIM:-b}
@@ -86,7 +91,7 @@ monitor() {
 
 if [ "$ME" = "$VICTIM" ] && [ "$BOOT" = 1 ]; then
     barrier up
-    touch $SYNC/$ME.kill
+    case "$MODE" in replace|cycle) touch $SYNC/$ME.$MODE ;; *) touch $SYNC/$ME.kill ;; esac
     sleep 600                       # the harness kills this VM
     exit 0
 fi
@@ -104,7 +109,8 @@ if [ "$ME" != "$VICTIM" ]; then
         timeout 60 sh -c "echo N > $D/peer$VI/link_event"
     fi && pass "peer$VI ($VICTIM) link down after the kill" || fail "peer$VI ($VICTIM) link did not go down"
     touch $SYNC/$ME.down
-    if [ "$ME" = "$COORD" ]; then
+    # replace: the harness starts the VM again by itself
+    if [ "$ME" = "$COORD" ] && [ "$MODE" != replace ]; then
         for v in $ALL; do
             [ "$v" = "$VICTIM" ] || wait_file $SYNC/$v.down 90 || fail "$v did not see $VICTIM go down"
         done
