@@ -2494,6 +2494,22 @@ static bool qntb_rx_fast(QntbState *s, QntbMsg *m)
 }
 
 /*
+ * Fabric mode: true (and logged) if connection @c has not named its peer
+ * within QNTB_UNBOUND_MS. Checked on every read timeout and after every
+ * message, so a peer that sends PINGs but never its HELLO v3 is closed too.
+ */
+static bool qntb_unbound_expired(QntbConn *c, int64_t now)
+{
+    if (c->s->fabric && !qatomic_read(&c->bound) &&
+        now - c->start_ms > QNTB_UNBOUND_MS) {
+        warn_report("qntb: port %u: no fabric HELLO within %d ms, closing "
+                    "the connection", c->s->port, QNTB_UNBOUND_MS);
+        return true;
+    }
+    return false;
+}
+
+/*
  * On every read timeout (QNTB_PING_MS): give up on a connection whose peer
  * has been silent for QNTB_CALL_TIMEOUT_MS. A stopped or hung peer QEMU
  * then counts as gone (SPEC §6.1), even if this end is not waiting for it.
@@ -2512,13 +2528,7 @@ static bool qntb_keepalive(QntbConn *c)
                     "dropping the link", QNTB_CALL_TIMEOUT_MS);
         return false;
     }
-    if (c->s->fabric && !qatomic_read(&c->bound) &&
-        now - c->start_ms > QNTB_UNBOUND_MS) {
-        warn_report("qntb: port %u: no fabric HELLO within %d ms, closing "
-                    "the connection", c->s->port, QNTB_UNBOUND_MS);
-        return false;
-    }
-    return true;
+    return !qntb_unbound_expired(c, now);
 }
 
 /* Keep the fds that came with a message; false if there are too many. */
@@ -2708,6 +2718,7 @@ static void qntb_conn_run(QntbConn *c)
     for (;;) {
         QntbHdr h;
         QntbMsg *m;
+        int64_t now;
 
         if (!qntb_read_full(c, &h, sizeof(h)) || h.len > QNTB_MAX_PAYLOAD) {
             break;
@@ -2720,7 +2731,12 @@ static void qntb_conn_run(QntbConn *c)
             g_free(m);
             break;
         }
-        qatomic_set(&c->last_rx_ms, qntb_now_ms());
+        now = qntb_now_ms();
+        qatomic_set(&c->last_rx_ms, now);
+        if (qntb_unbound_expired(c, now)) {
+            g_free(m);
+            break;
+        }
         if (m->type >= QNTB_EV_CONNECTED) {
             g_free(m);      /* internal types are not accepted from outside */
             continue;
