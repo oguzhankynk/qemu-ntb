@@ -2115,7 +2115,19 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
         return;
     }
 
+    /*
+     * Under tx_lock, as qntb_detach and qntb_stop_threads: a connection
+     * that has already ended (its rx thread read the HELLO and then EOF) or
+     * that would outlive the device is never bound, so p->conn is always
+     * NULL or a live connection, and the current connection is not
+     * replaced by a dead one.
+     */
     qemu_mutex_lock(&s->tx_lock);
+    if (c->closed || qatomic_read(&s->stopping)) {
+        qntb_conn_drop_locked(c);
+        qemu_mutex_unlock(&s->tx_lock);
+        return;
+    }
     old = p->conn;
     if (old) {
         qntb_conn_drop_locked(old);     /* while current: unmaps its windows */
