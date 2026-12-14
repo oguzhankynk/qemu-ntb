@@ -13,6 +13,8 @@
 #                   QNTB_OPTS adds device properties (e.g. msi-fwd=off).
 #                   FAST_MW=off uses the message path for windows (default
 #                   here: on; the device's own default is off).
+#                   FABRIC=<dir>:<port>:<ports> adds one device in fabric
+#                   mode (multi-port; scripts/run-fabric.sh) instead.
 # QEMU_BIN: another QEMU binary (e.g. a build with sanitizers).
 set -euo pipefail
 
@@ -74,6 +76,12 @@ for s in "$SOCK" "${SOCK2:-}" ${SOCKS:-}; do
         ARGS+=(-device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"path\":\"$s\",\"type\":\"unix\"}}")
     fi
 done
+
+if [ -n "${FABRIC:-}" ]; then
+    IFS=: read -r fdir fport fports <<< "$FABRIC"
+    per="QNTB_OPTS_${NAME^^}"; per="${!per:-}"
+    ARGS+=(-device "qntb,fabric=$fdir,port=$fport,ports=$fports,fast-mw=${FAST_MW:-on}${QNTB_OPTS:+,$QNTB_OPTS}${per:+,$per}")
+fi
 
 # MESH_NET=<group port>: a virtio-net NIC on an L2 network shared by every VM
 # started with the same port (UDP multicast on the host's loopback); MAC from
