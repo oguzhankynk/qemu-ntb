@@ -40,9 +40,11 @@ C=$(ls /sys/kernel/debug/ntb_pingpong/*/count 2>/dev/null | head -n 1)
 count() { cat $C 2>/dev/null || echo -1; }
 barrier started
 sleep 3                         # every link comes up, the ring settles
-dmesg -c > /dev/null            # look only at the settled ring below
+dmesg -c > /tmp/early           # the checks below look at the settled ring
 c0=$(count); sleep $SECS; c1=$(count)
-min=$((SECS * 1000 / DELAY / 10))
+# a single token going round N ports reaches each one every N * DELAY ms;
+# want at least half of that
+min=$((SECS * 1000 / DELAY / N / 2))
 [ $((c1 - c0)) -ge $min ] && pass "count advanced $c0 -> $c1 in $SECS s" ||
     fail "count $c0 -> $c1 in $SECS s (want at least +$min)"
 
@@ -57,6 +59,10 @@ n=$(wc -l < /tmp/pong); prev=-1; dec=0
 while read -r v; do v=$((v)); [ $v -lt $prev ] && dec=$((dec + 1)); prev=$v; done < /tmp/pong
 [ "$n" -ge "$min" ] && [ $dec = 0 ] && pass "$n pongs, spad values grow to $prev" ||
     fail "$n pongs, $dec times the spad value went back"
+# errors from the probe and link-up too ("Messages unsupported": the
+# device has no message registers yet, and ntb_pingpong uses scratchpads)
+grep -iE "ntb_pingpong.*(unsupported|error|fail)" /tmp/early | grep -v "Messages unsupported" &&
+    fail "ntb_pingpong error lines (probe, link-up)"
 dmesg | grep -iE "ntb_pingpong.*(unsupported|error|fail)" && fail "ntb_pingpong error lines"
 
 # the last port leaves; the ring closes over the others
