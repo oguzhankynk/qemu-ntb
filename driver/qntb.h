@@ -56,7 +56,6 @@ struct qntb_dev {
 	 */
 	struct qntb_mw mw[QNTB_MAX_OUT];
 	struct qntb_mw in[QNTB_MAX_OUT];
-	u8 out_pidx[QNTB_MAX_OUT];	/* fabric: the peer window o reaches */
 	struct qntb_vec vec[QNTB_MAX_DBVEC];
 	bool force_link_down;		/* report a down before an up (SPEC §10.2) */
 	int dead;			/* device stopped answering (set once) */

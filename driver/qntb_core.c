@@ -837,7 +837,6 @@ static int qntb_read_fabric_mws(struct qntb_dev *q)
 		q->mw[o].bar = bar;
 		q->mw[o].size = size;
 		q->mw[o].base = pci_resource_start(pdev, bar) + off;
-		q->out_pidx[o] = pidx;
 	}
 	for (pidx = 0; pidx < q->peer_cnt; pidx++) {
 		for (o = 0; o < k; o++) {
