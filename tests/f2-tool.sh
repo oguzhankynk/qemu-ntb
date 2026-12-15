@@ -12,7 +12,14 @@
 # - A peer whose link is down (the last VM disables its link): reads all
 #   ones without waiting, its scratchpads are not written, and the
 #   doorbells rung meanwhile reach the other peers but never reach it, not
-#   even after its link is up again.
+#   even after its link is up again. With its own link disabled, the last
+#   VM rings a doorbell: it reaches nobody, so DEV_STATUS.PEER_DROP and
+#   every peer's PEER_DROP_MASK bit are set (devmem).
+#   Only the sender side is tested here: the senders have seen the link go
+#   down, so they send nothing. The target-side checks (SPEC 6.4: a
+#   disabled target drops what still arrives; 13.7: acceptance numbers)
+#   would need a write in flight while the target disables, which a shell
+#   test cannot time.
 # - Stale bits: doorbell bits pending in DB_STATUS are gone after the
 #   driver is removed and loaded again, and bits rung while the driver was
 #   away never arrive.
@@ -118,6 +125,20 @@ barrier dbdone
 if [ "$ME" = "$LAST" ]; then
     echo N > $D/link
     i=0; while [ $i -lt $NP ]; do check_down_read $i "own link down"; i=$((i + 1)); done
+    # a doorbell with our link disabled is dropped for every peer
+    bar0=$(($(sed -n 1p $(ls -d /sys/bus/pci/drivers/ntb_hw_qntb/0000:* | head -n 1)/resource | cut -d' ' -f1)))
+    if ! command -v devmem > /dev/null; then
+        fail "no devmem for the PEER_DROP check"
+    else
+        devmem $((bar0 + 0xc)) 32 0xffffffff; devmem $((bar0 + 0x824)) 32 0xffffffff
+        echo "s $((1 << (24 + P)))" > $D/peer_db || fail "peer_db write"
+        st=$(($(devmem $((bar0 + 0xc)) 32))); dm=$(($(devmem $((bar0 + 0x824)) 32)))
+        all=$(( (1 << NP) - 1 ))
+        [ $((st & 2)) = 2 ] && [ $dm = $all ] &&
+            pass "doorbell with the link disabled: PEER_DROP set, PEER_DROP_MASK $(hex $dm)" ||
+            fail "doorbell with the link disabled: DEV_STATUS $(hex $st), PEER_DROP_MASK $(hex $dm), want PEER_DROP and $(hex $all)"
+        devmem $((bar0 + 0xc)) 32 0xffffffff; devmem $((bar0 + 0x824)) 32 0xffffffff
+    fi
     touch $SYNC/$ME.disabled
     barrier downdone
     echo Y > $D/link
