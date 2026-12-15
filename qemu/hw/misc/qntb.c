@@ -126,6 +126,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 #define QNTB_CALL_DEADLINE_MS 2500
 #define QNTB_CALL_DEADLINE_MAX 60000
 #define QNTB_LOG_MAX        256             /* log lines queued, then dropped */
+#define QNTB_TX_NO_BARRIER  (1u << 31)      /* qntb_conn_send_locked flag */
 #define QNTB_PING_MS        500
 #define QNTB_MAX_PAYLOAD    (QNTB_DMA_CHUNK + 64)
 #define QNTB_TX_LIMIT       (32 * MiB)      /* unsent bytes: peer is stuck */
@@ -449,6 +450,9 @@ struct QntbPeer {
     bool peer_enable;
     bool peer_held;             /* the peer's end is in its hold-off */
     bool held_sent;             /* the held we told the peer last */
+    bool state_sent;            /* a STATE went to this session: */
+    bool enable_sent;           /*   the enable and */
+    uint32_t accept_sent;       /*   accept it carried */
     uint32_t peer_accept;
     bool peer_fast;             /* the peer maps what we grant */
     bool refuse_logged;         /* fabric: an identity refusal was logged */
@@ -1030,19 +1034,23 @@ static void qntb_conn_drop(QntbConn *c)
  * with s->lock or the BQL held. Messages go out in the order they were
  * queued. A copy of @pass_fd (-1: none) goes with the message. Returns the
  * connection number, 0 if the message was dropped (@c is gone).
+ * QNTB_TX_NO_BARRIER in @type: the message changes nothing that a barrier
+ * must cover (qntb_send_state), so it does not count in tx_seq.
  */
 static uint32_t qntb_conn_send_locked(QntbConn *c, uint32_t type,
                                       const void *a, size_t alen,
                                       const void *b, size_t blen, int pass_fd)
 {
-    QntbHdr h = { .type = type, .len = alen + blen };
+    bool barrier = !(type & QNTB_TX_NO_BARRIER);
+    QntbHdr h = { .type = type & ~QNTB_TX_NO_BARRIER, .len = alen + blen };
     size_t total = sizeof(h) + alen + blen, sent = 0;
     QntbTx *t;
 
     if (c->closed) {
         return 0;
     }
-    if (type != QNTB_MSG_PING && type != QNTB_MSG_RESP &&
+    type = h.type;
+    if (barrier && type != QNTB_MSG_PING && type != QNTB_MSG_RESP &&
         type != QNTB_MSG_SYNC) {
         c->tx_seq++;
     }
@@ -1274,18 +1282,30 @@ static bool qntb_held(QntbPeer *p, int64_t now)
     return p->down_since_ms && now - p->down_since_ms < p->s->link_dwell_ms;
 }
 
-/* Under lock. */
-static void qntb_send_state(QntbPeer *p)
+/*
+ * Under lock: tell the peer our state at time @now. A STATE that changes
+ * only held does not count for the barrier (SPEC §4 covers our enable and
+ * acceptance number, which the peer applies to what we send; held only
+ * tells it when it may come up): a peer whose link is down and that has
+ * stalled then costs our BAR0 reads no SYNC.
+ */
+static void qntb_send_state(QntbPeer *p, int64_t now)
 {
     QntbState *s = p->s;
     QntbStateMsg m = {
         .enable = !!(s->link_ctrl & QNTB_LINK_ENABLE),
         .accept = s->accept,
-        .held = qntb_held(p, qntb_now_ms()),
+        .held = qntb_held(p, now),
     };
+    bool held_only = p->state_sent && p->enable_sent == m.enable &&
+                     p->accept_sent == m.accept;
 
     p->held_sent = m.held;
-    qntb_send(p, QNTB_MSG_STATE, &m, sizeof(m), NULL, 0);
+    p->state_sent = true;
+    p->enable_sent = m.enable;
+    p->accept_sent = m.accept;
+    qntb_send(p, QNTB_MSG_STATE | (held_only ? QNTB_TX_NO_BARRIER : 0), &m,
+              sizeof(m), NULL, 0);
 }
 
 /* Fabric mode sends HELLO v3: who we are follows the configuration. */
@@ -2057,11 +2077,14 @@ static void qntb_update_link(QntbPeer *p)
                 !p->peer_held;
 
     if (held != p->held_sent && p->present) {
-        qntb_send_state(p);         /* our hold-off began or ended */
+        qntb_send_state(p, now);    /* our hold-off began or ended */
     }
-    if (want && !p->up && held) {
+    if (held) {
+        /* its end is a change to tell the peer, whatever we want now */
         timer_mod(p->link_timer, p->down_since_ms + s->link_dwell_ms);
-        return;
+        if (want && !p->up) {
+            return;
+        }
     }
     if (want == p->up) {
         return;
@@ -2073,7 +2096,7 @@ static void qntb_update_link(QntbPeer *p)
         if (s->link_dwell_ms) {
             /* tell the peer now, and again when the hold-off is over */
             if (p->present) {
-                qntb_send_state(p);
+                qntb_send_state(p, now);
             }
             timer_mod(p->link_timer, now + s->link_dwell_ms);
         }
@@ -2338,6 +2361,7 @@ static void qntb_peer_lost(QntbPeer *p)
     p->cfg_diff = 0;
     p->peer_enable = false;
     p->peer_held = false;
+    p->state_sent = false;          /* the next session starts afresh */
     p->peer_fast = false;
     memset(p->grant_out, 0, sizeof(p->grant_out));  /* gone with the peer */
     qntb_update_link(p);
@@ -2364,7 +2388,7 @@ static void qntb_check_present(QntbConn *c)
 
     if (!p->present && c->got_hello && c->got_ack) {
         p->present = true;
-        qntb_send_state(p);
+        qntb_send_state(p, qntb_now_ms());
         qntb_update_link(p);
         qntb_fast_offer(p);
     }
@@ -2688,7 +2712,9 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
         if (m->len >= QNTB_STATE_MIN_LEN) {
             QntbStateMsg st = { 0 };
 
-            memcpy(&st, m->data, MIN(m->len, sizeof(st)));
+            /* a short STATE (an older peer) says held = 0 */
+            memcpy(&st, m->data, m->len >= sizeof(st) ? sizeof(st)
+                                                      : QNTB_STATE_MIN_LEN);
             /* applied at once: state-lag-ms delays only enable */
             p->peer_held = st.held;
             if (s->state_lag_ms) {
@@ -2708,6 +2734,7 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
                 p->sq[i].enable = st.enable;
                 p->sq[i].due = qntb_now_ms() + s->state_lag_ms;
                 qntb_state_lag_run(p);
+                qntb_update_link(p);    /* held counts now */
                 break;
             }
             p->peer_enable = st.enable;
@@ -3697,7 +3724,7 @@ static void qntb_reset_bar0(QntbState *s)
     s->irq_pending[0] = s->irq_pending[1] = 0;
     s->accept++;                    /* drop operations from before (§13.7) */
     for (unsigned i = 0; i < s->n_peers; i++) {
-        qntb_send_state(&s->peers[i]);
+        qntb_send_state(&s->peers[i], qntb_now_ms());
         qntb_fast_offer(&s->peers[i]);
     }
 }
@@ -4033,8 +4060,13 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
         }
         for (unsigned i = 0; i < s->n_peers; i++) {
             p = &s->peers[i];
-            if (was != !!(s->link_ctrl & QNTB_LINK_ENABLE)) {
-                qntb_send_state(p);
+            /*
+             * A disable that takes the link down with a hold-off: the
+             * STATE that qntb_update_link sends says enable = 0 as well.
+             */
+            if (was != !!(s->link_ctrl & QNTB_LINK_ENABLE) &&
+                !(was && p->up && s->link_dwell_ms)) {
+                qntb_send_state(p, qntb_now_ms());
             }
             qntb_update_link(p);
             qntb_fast_offer(p);
