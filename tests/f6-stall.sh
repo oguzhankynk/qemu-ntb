@@ -102,11 +102,14 @@ EOF
 bash /tmp/traffic.sh &
 TP=$!
 ops() { cat /tmp/ops 2>/dev/null || echo 0; }
+t_win=$(now_ms)
 sleep 3
 o0=$(ops)
 [ "$o0" -gt 0 ] && pass "traffic runs ($o0 operations in 3 s)" || fail "no traffic"
 # This VM's vCPU may itself wait in a BAR0 read while the peer is stopped,
-# so times are taken from t_req, just before the stop is asked for.
+# even before it gets here (the first VM asks for the stop), so slow
+# operations are looked for from t_win on, before the traffic phase, and
+# times are given from t_req (negative: before this VM got here).
 t_req=$(now_ms)
 [ "$ME" = "$FIRST" ] && touch $SYNC/$LAST.stop
 wait_file $SYNC/$LAST.paused 60 || fail "$LAST not stopped"
@@ -138,13 +141,13 @@ touch /tmp/traffic.stop; wait $TP
 # worst operation from the request until SIGCONT, and after the down
 worst=0; worst_at=0; worst_op=none; slow=0; late=0
 while read -r t dt what; do
-    [ $t -lt $t_req ] && continue
+    [ $t -lt $t_win ] && continue
     [ $t -gt $t_cont ] && continue
     [ $dt -gt $worst ] && { worst=$dt; worst_at=$((t - t_req)); worst_op=$what; }
     [ $dt -gt 500 ] && slow=$((slow + 1))
     [ $((t - dt)) -gt $((t_down + 200)) ] && [ $t -lt $t_after ] && [ $dt -gt 200 ] && late=$((late + 1))
 done < /tmp/slow
-log "slow operations (>50 ms) until SIGCONT, <ended ms after the request>:<ms>:<op>: $(awk -v s=$t_req -v c=$t_cont '$1 >= s && $1 <= c { printf "%d:%d:%s ", $1 - s, $2, $3 }' /tmp/slow)"
+log "slow operations (>50 ms) until SIGCONT, <ended ms after the request>:<ms>:<op>: $(awk -v w=$t_win -v s=$t_req -v c=$t_cont '$1 >= w && $1 <= c { printf "%d:%d:%s ", $1 - s, $2, $3 }' /tmp/slow)"
 log "worst operation: $worst ms ($worst_op, ended $worst_at ms after the request), link down seen $((t_down - t_req)) ms after the request, $(ops) operations"
 [ $worst -le 3500 ] && pass "worst operation $worst ms, bounded by the keepalive timeout" ||
     fail "worst operation $worst ms"
