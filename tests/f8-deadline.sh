@@ -121,11 +121,19 @@ cut_ms() {          # <marker>: ms from the marker to MUTED's link down
         index($0, m) { s = t($0); next }
         s != "" && index($0, d) { printf "%d\n", t($0) - s; exit }'
 }
+# MUTED's device connects again within milliseconds of the drop, and the
+# new session's handshake counts for the barrier: if a BAR0 read (the rest
+# of this one's read(), the interrupt handler) comes before the main loop
+# has raised the link-down interrupt, it waits a second deadline first.
 check_time() {      # <what> <marker> <ms the read took>
     c=$(cut_ms $2); lo=$((DL - 50)); hi=$((DL + 1000))
-    [ -n "$c" ] && [ $c -ge $lo ] && [ $c -le $hi ] &&
-        pass "$1: the wait ended at the deadline, $c ms (deadline $DL)" ||
-        fail "$1: the link went down after '$c' ms, want $lo..$hi"
+    if [ -n "$c" ] && [ $c -ge $lo ] && [ $c -le $hi ]; then
+        pass "$1: the wait ended at the deadline, $c ms (deadline $DL)"
+    elif [ -n "$c" ] && [ $c -ge $((lo + DL)) ] && [ $c -le $((hi + DL)) ]; then
+        pass "$1: two waits ended at the deadline each, $c ms (deadline $DL; the peer was back before the link-down interrupt)"
+    else
+        fail "$1: the link went down after '$c' ms, want $lo..$hi (or twice the deadline)"
+    fi
     [ -n "$c" ] && [ $DL -gt 2500 ] && [ $c -gt 2500 ] &&
         pass "$1: the wait outlived the 2 s silence timeout: keepalives kept it alive"
     [ $3 -ge $lo ] && [ $3 -le $((2 * DL + 1500)) ] &&
