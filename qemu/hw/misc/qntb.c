@@ -41,7 +41,10 @@
  * Because nothing on the receive side needs the BQL, a vCPU may wait for
  * the peer while holding it: two QEMUs cannot deadlock on each other. A
  * wait ends after QNTB_CALL_TIMEOUT_MS without a sign of life from the
- * peer, and the link then counts as lost (SPEC Annex A).
+ * peer, and the link then counts as lost (SPEC Annex A). A call made with
+ * the BQL held (vCPU, main loop) also ends call-timeout-ms after it started,
+ * whatever the peer's keepalives say: one stalled peer holds a BAR access
+ * at most that long, and N stalled peers N times that (qntb_call_conn).
  *
  * Barrier rule (SPEC §4): every BAR0 read first does a SYNC round trip with
  * the peer. When the reply arrives, the peer has applied everything this
@@ -118,6 +121,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 #define QNTB_DESC_SIZE      32
 #define QNTB_LINK_DWELL_MS  100             /* SPEC §6.1 */
 #define QNTB_CALL_TIMEOUT_MS 2000           /* peer silent: connection lost */
+/* call-timeout-ms: fabric default; two-node: 0 (none), as before it existed */
+#define QNTB_CALL_DEADLINE_MS 2500
+#define QNTB_CALL_DEADLINE_MAX 60000
 #define QNTB_PING_MS        500
 #define QNTB_MAX_PAYLOAD    (QNTB_DMA_CHUNK + 64)
 #define QNTB_TX_LIMIT       (32 * MiB)      /* unsent bytes: peer is stuck */
@@ -505,6 +511,7 @@ struct QntbState {
     uint32_t dma_channels;
     bool msi_fwd;
     bool fast_mw;
+    uint32_t call_timeout_ms;   /* deadline of calls under the BQL, 0: none */
     uint32_t posted_mask;       /* pidx bits: a posted message went out */
 
     bool fabric;                /* fabric mode: fabric= is set */
@@ -551,6 +558,12 @@ struct QntbState {
      */
     uint32_t link_dwell_ms, event_lag_ms, state_lag_ms;
     bool drop_link_down;    /* never raise LINK_DOWN (a missed down) */
+    /*
+     * x-mute-calls (test only): while the file at this path exists, SYNC
+     * and SPAD_RD requests get no reply; everything else, keepalives
+     * included, goes on. Shows that call-timeout-ms ends a vCPU's wait.
+     */
+    char *mute_path;
     QEMUTimer *evt_lag_timer;
     uint32_t evt_lag_bits;      /* lagged LINK_UP/LINK_DOWN not raised yet */
     int64_t evt_lag_due[2];     /* when each is due: [0] up, [1] down */
@@ -1272,6 +1285,14 @@ static uint32_t qntb_peer_code(uint32_t code)
  * The timeout runs from the connection's last sign of life, not from the
  * call: a peer that is busy working through earlier messages is not "lost".
  * Only the connection that went silent is dropped.
+ *
+ * A call made with the BQL held (a vCPU's BAR access: barrier SYNCs, peer
+ * spad and message-path window reads; the main loop's SYNCs) also has a
+ * deadline, call-timeout-ms from its start, keepalives or not: the guest
+ * may wait with interrupts off, and the whole QEMU main loop waits with it.
+ * Past the deadline the connection is dropped as above. Calls are made one
+ * after the other, so a BAR access that needs k stalled peers can take k
+ * times the deadline. The DMA thread holds no BQL and has no deadline.
  */
 static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
                            void *req, size_t rlen, const void *data,
@@ -1280,6 +1301,9 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
 {
     QntbWaiter w = { .buf = out, .len = olen };
     int64_t start = qntb_now_ms();
+    int64_t deadline = s->call_timeout_ms && bql_locked()
+                       ? start + s->call_timeout_ms : INT64_MAX;
+    bool late = false;
 
     qemu_mutex_lock(&s->resp_lock);
     w.id = ++s->next_id ? s->next_id : ++s->next_id;     /* never 0 */
@@ -1306,9 +1330,11 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
     qemu_mutex_lock(&s->resp_lock);
     while (!w.done) {
         int64_t alive = MAX(start, qatomic_read(&c->last_rx_ms));
-        int64_t left = alive + QNTB_CALL_TIMEOUT_MS - qntb_now_ms();
+        int64_t now = qntb_now_ms();
+        int64_t left = MIN(alive + QNTB_CALL_TIMEOUT_MS, deadline) - now;
 
         if (left <= 0) {
+            late = now >= deadline;
             break;
         }
         qemu_cond_timedwait(&s->resp_cond, &s->resp_lock, MIN(left, 100));
@@ -1318,9 +1344,14 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
 
     if (!w.done) {
         /* SPEC Annex A: a peer that does not answer counts as lost. */
-        qntb_log(s, QNTB_LOG_ERROR,
-                 "qntb: peer did not answer in %d ms, dropping the link",
-                 QNTB_CALL_TIMEOUT_MS);
+        if (late) {
+            qntb_log(s, QNTB_LOG_ERROR, "qntb: peer did not answer within "
+                     "call-timeout-ms (%u ms), dropping the link",
+                     s->call_timeout_ms);
+        } else {
+            qntb_log(s, QNTB_LOG_ERROR, "qntb: peer did not answer in %d ms, "
+                     "dropping the link", QNTB_CALL_TIMEOUT_MS);
+        }
         qntb_conn_drop(c);
         *code = QNTB_DMA_ERR_LINK;
         return false;
@@ -2149,6 +2180,12 @@ static uint32_t qntb_link_status(QntbState *s)
 
 /* ---- target side (SPEC §6.4) -------------------------------------------- */
 
+/* x-mute-calls (test only): leave SYNC and SPAD_RD requests unanswered. */
+static bool qntb_muted(QntbState *s)
+{
+    return s->mute_path && access(s->mute_path, F_OK) == 0;
+}
+
 /* Under lock: an operation to or from peer @p was dropped (SPEC §7.4). */
 static void qntb_peer_dropped(QntbPeer *p)
 {
@@ -2652,7 +2689,7 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
         qntb_on_mw_rd(p, m);
         break;
     case QNTB_MSG_SPAD_RD:
-        if (m->len >= sizeof(QntbSpadRd)) {
+        if (m->len >= sizeof(QntbSpadRd) && !qntb_muted(s)) {
             QntbSpadRd r;
             uint32_t v = ~0u;
 
@@ -2664,7 +2701,7 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
         }
         break;
     case QNTB_MSG_SYNC:
-        if (m->len >= sizeof(QntbCall)) {
+        if (m->len >= sizeof(QntbCall) && !qntb_muted(s)) {
             QntbCall call;
 
             memcpy(&call, m->data, sizeof(call));
@@ -2798,7 +2835,7 @@ static bool qntb_rx_fast(QntbState *s, QntbMsg *m)
     }
     if (m->type == QNTB_MSG_RESP) {
         qntb_on_resp(s, m);
-    } else if (m->len >= sizeof(QntbCall)) {
+    } else if (m->len >= sizeof(QntbCall) && !qntb_muted(s)) {
         QntbCall c;
 
         memcpy(&c, m->data, sizeof(c));
@@ -4028,8 +4065,11 @@ static bool qntb_bar0_valid(hwaddr addr, unsigned size)
 }
 
 /*
- * PEER_SPAD read: a call to that one peer (fabric: the one PEER_SEL
- * selects), no other peer is waited for. All ones if it is down.
+ * PEER_SPAD read: a SPAD_RD call to that one peer (fabric: the one PEER_SEL
+ * selects). All ones if it is down or does not answer in time. The
+ * barrier SYNC that qntb_bar0_read() does first may wait for every peer
+ * with a posted message in flight, and after a doorbell that is all of
+ * them; each call has its own deadline (qntb_call_conn).
  */
 static uint32_t qntb_peer_spad_read(QntbState *s, uint32_t idx)
 {
@@ -4376,6 +4416,13 @@ static bool qntb_check_config(QntbState *s, Error **errp)
     }
     if (!s->doorbells) {
         s->doorbells = s->fabric ? 64 : 32;
+    }
+    if (s->call_timeout_ms == UINT32_MAX) {
+        s->call_timeout_ms = s->fabric ? QNTB_CALL_DEADLINE_MS : 0;
+    } else if (s->call_timeout_ms > QNTB_CALL_DEADLINE_MAX) {
+        error_setg(errp, "qntb: call-timeout-ms must be at most %d (0: none)",
+                   QNTB_CALL_DEADLINE_MAX);
+        return false;
     }
     if (s->fabric) {
         if (!qntb_check_fabric(s, errp)) {
@@ -4763,6 +4810,10 @@ static const Property qntb_properties[] = {
     DEFINE_PROP_UINT32("event-lag-ms", QntbState, event_lag_ms, 0),
     DEFINE_PROP_UINT32("state-lag-ms", QntbState, state_lag_ms, 0),
     DEFINE_PROP_BOOL("drop-link-down", QntbState, drop_link_down, false),
+    /* UINT32_MAX: the mode's default (fabric 2500 ms, two-node none) */
+    DEFINE_PROP_UINT32("call-timeout-ms", QntbState, call_timeout_ms,
+                       UINT32_MAX),
+    DEFINE_PROP_STRING("x-mute-calls", QntbState, mute_path),
 };
 
 static void qntb_class_init(ObjectClass *oc, const void *data)
