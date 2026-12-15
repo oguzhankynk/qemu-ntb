@@ -188,7 +188,11 @@ typedef struct QEMU_PACKED {
 typedef struct QEMU_PACKED {
     uint32_t enable;
     uint32_t accept;
+    uint32_t held;              /* the sender's end is in its hold-off */
 } QntbStateMsg;
+
+/* a STATE without held (an older peer) */
+#define QNTB_STATE_MIN_LEN offsetof(QntbStateMsg, held)
 
 typedef struct QEMU_PACKED {
     uint32_t accept;
@@ -434,6 +438,8 @@ struct QntbPeer {
     bool present, cfg_mismatch;
     uint32_t cfg_diff;          /* QNTB_PEER_CFG_* that differ */
     bool peer_enable;
+    bool peer_held;             /* the peer's end is in its hold-off */
+    bool held_sent;             /* the held we told the peer last */
     uint32_t peer_accept;
     bool peer_fast;             /* the peer maps what we grant */
     bool refuse_logged;         /* fabric: an identity refusal was logged */
@@ -1203,14 +1209,26 @@ static void *qntb_tx_thread(void *opaque)
     return NULL;
 }
 
+/*
+ * Under lock: is our end of the link to @p in its hold-off, the
+ * link-dwell-ms after a drop during which UP stays 0 (SPEC §6.1)?
+ */
+static bool qntb_held(QntbPeer *p, int64_t now)
+{
+    return p->down_since_ms && now - p->down_since_ms < p->s->link_dwell_ms;
+}
+
+/* Under lock. */
 static void qntb_send_state(QntbPeer *p)
 {
     QntbState *s = p->s;
     QntbStateMsg m = {
         .enable = !!(s->link_ctrl & QNTB_LINK_ENABLE),
         .accept = s->accept,
+        .held = qntb_held(p, qntb_now_ms()),
     };
 
+    p->held_sent = m.held;
     qntb_send(p, QNTB_MSG_STATE, &m, sizeof(m), NULL, 0);
 }
 
@@ -1945,15 +1963,29 @@ static void qntb_any_up_update(QntbState *s)
     }
 }
 
-/* Under lock. */
+/*
+ * Under lock. The hold-off after a drop belongs to the link, not to one
+ * end: an end does not come up while either end is held off. Each end
+ * tells the other when its own hold-off starts and ends (STATE.held), and
+ * comes up only after the peer said it is over. So when the first end
+ * comes up, the other one is out of its hold-off already, and it comes up
+ * when it applies the first end's STATE, ahead of anything that end sends
+ * after seeing UP (SPEC §13.4). With hold-offs of their own, the end that
+ * finished first would come up and ring a doorbell that the other end
+ * takes while its LINK_STATUS still reads down.
+ */
 static void qntb_update_link(QntbPeer *p)
 {
     QntbState *s = p->s;
-    bool want = (s->link_ctrl & QNTB_LINK_ENABLE) && qntb_peer_enabled(p);
     int64_t now = qntb_now_ms();
+    bool held = qntb_held(p, now);
+    bool want = (s->link_ctrl & QNTB_LINK_ENABLE) && qntb_peer_enabled(p) &&
+                !p->peer_held;
 
-    if (want && !p->up && p->down_since_ms &&
-        now - p->down_since_ms < s->link_dwell_ms) {
+    if (held != p->held_sent && p->present) {
+        qntb_send_state(p);         /* our hold-off began or ended */
+    }
+    if (want && !p->up && held) {
         timer_mod(p->link_timer, p->down_since_ms + s->link_dwell_ms);
         return;
     }
@@ -1964,6 +1996,13 @@ static void qntb_update_link(QntbPeer *p)
     p->link_gen++;
     if (!want) {
         p->down_since_ms = now;
+        if (s->link_dwell_ms) {
+            /* tell the peer now, and again when the hold-off is over */
+            if (p->present) {
+                qntb_send_state(p);
+            }
+            timer_mod(p->link_timer, now + s->link_dwell_ms);
+        }
     }
     if (s->fabric) {
         s->peer_link_chg |= 1u << p->idx;
@@ -2209,6 +2248,7 @@ static void qntb_peer_lost(QntbPeer *p)
     p->cfg_mismatch = false;
     p->cfg_diff = 0;
     p->peer_enable = false;
+    p->peer_held = false;
     p->peer_fast = false;
     memset(p->grant_out, 0, sizeof(p->grant_out));  /* gone with the peer */
     qntb_update_link(p);
@@ -2555,10 +2595,12 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
         qntb_check_present(c);
         break;
     case QNTB_MSG_STATE:
-        if (m->len >= sizeof(QntbStateMsg)) {
-            QntbStateMsg st;
+        if (m->len >= QNTB_STATE_MIN_LEN) {
+            QntbStateMsg st = { 0 };
 
-            memcpy(&st, m->data, sizeof(st));
+            memcpy(&st, m->data, MIN(m->len, sizeof(st)));
+            /* applied at once: state-lag-ms delays only enable */
+            p->peer_held = st.held;
             if (s->state_lag_ms) {
                 unsigned i;
 
@@ -3536,6 +3578,10 @@ static void qntb_reset_bar0(QntbState *s)
             p->up = false;
             p->link_gen++;
             p->down_since_ms = qntb_now_ms();
+            if (s->link_dwell_ms) {
+                /* the STATE sent below says held; this one says it ends */
+                timer_mod(p->link_timer, p->down_since_ms + s->link_dwell_ms);
+            }
             qntb_fast_apply_peer(p);
         }
     }

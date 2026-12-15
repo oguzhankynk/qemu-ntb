@@ -278,6 +278,11 @@ UP = LINK_CTRL.ENABLE (local) ∧ PEER_ENABLED
   100 ms (`SHOULD`). (This avoids a race with the delayed cleanup in Linux
   `ntb_transport`. Real hardware gives no such guarantee; the QEMU device's
   `link-dwell-ms` property sets it, and 0 turns it off for tests.)
+- This hold-off belongs to the link: neither end becomes `UP` while either
+  end is still held off (`MUST`). Otherwise the end whose hold-off ends first
+  comes up, and what it sends right away (a scratchpad command and a
+  doorbell) reaches an end whose `LINK_STATUS` still reads 0, which breaks
+  the intent of §13.4. Linux `ntb_perf` loses such a command.
 - If the peer disappears (VM stopped, reset, transport lost),
   `PEER_PRESENT = 0` and `UP = 0`.
 

@@ -24,7 +24,7 @@ struct hdr { uint32_t type; uint32_t len; };
 |---|---|---|---|
 | 1 | `HELLO` | version, mw_count, mw_size[2] (u64), spads, doorbells, flags | — |
 | 2 | `HELLO_ACK` | — | — |
-| 3 | `STATE` | enable, accept | — |
+| 3 | `STATE` | enable, accept, held | — |
 | 4 | `SPAD_WR` | accept, idx, val | — |
 | 5 | `DB_SET` | accept, pad, bits (u64) | — |
 | 6 | `MW_WR` | id, accept, mw, len, off (u64), then `len` data bytes | `RESP` if id ≠ 0 |
@@ -52,10 +52,16 @@ larger than 64 KiB + 64 bytes ends the connection.
 
 ## Link state and acceptance numbers
 
-`STATE` carries the sender's `LINK_CTRL.ENABLE` and its **acceptance
-number**. An end sends `STATE` whenever `ENABLE` changes, after a reset, and
-when the peer becomes present. The link is up on an end when its own
-`ENABLE` is 1 and the peer reported `enable = 1`.
+`STATE` carries the sender's `LINK_CTRL.ENABLE`, its **acceptance
+number**, and `held`: 1 while the sender's end is in the hold-off after a
+link drop (`link-dwell-ms`, SPEC §6.1). An end sends `STATE` whenever
+`ENABLE` changes, after a reset, when the peer becomes present, and when its
+hold-off begins or ends. The link is up on an end when its own `ENABLE` is
+1, its own hold-off is over, and the peer reported `enable = 1` and
+`held = 0`. An end therefore comes up only after the other end's hold-off is
+over, and the other end comes up when it applies that `STATE`, before
+anything the first end sends after it. A `STATE` without `held` (8 bytes)
+counts as `held = 0`.
 
 The acceptance number belongs to the target. It changes when `ENABLE` goes
 from 0 to 1 and on every reset. Every operation on the peer (`SPAD_WR`,
