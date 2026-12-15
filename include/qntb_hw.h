@@ -75,8 +75,14 @@
 #define QNTB_REG_MISMATCH_MASK  0x81C
 #define QNTB_REG_PEER_LINK_CHG  0x820   /* W1C: the peer's UP changed */
 #define QNTB_REG_PEER_DROP_MASK 0x824   /* W1C: per-peer PEER_DROP */
+#define QNTB_REG_OUT_MW_COUNT   0x830   /* outbound windows K = 2 (PORTS - 1) */
+#define QNTB_REG_IN_MW_PER_PEER 0x834   /* inbound window slots per peer: K */
 #define QNTB_REG_PEER_BASE      0x900   /* PEER[i] */
 #define QNTB_REG_PEER_STRIDE    0x10
+#define QNTB_REG_OUT_MW_BASE    0xA00   /* OUT_MW[o] */
+#define QNTB_REG_OUT_MW_STRIDE  0x20
+#define QNTB_REG_IN_MW_BASE     0x1000  /* IN_MW[pidx][w]: MW block layout */
+#define QNTB_REG_IN_MW_STRIDE   0x40    /* at BASE + (pidx * K + w) * STRIDE */
 
 /* MW block (offset from QNTB_REG_MW_BASE + i * QNTB_REG_MW_STRIDE) */
 #define QNTB_MW_BAR             0x00
@@ -93,6 +99,19 @@
 #define QNTB_PEER_PORT          0x00    /* the peer's port */
 #define QNTB_PEER_LINK_GEN      0x04    /* changes of this peer's UP */
 #define QNTB_PEER_CFG           0x08    /* QNTB_PEER_CFG_*: what differs */
+
+/*
+ * OUT_MW block (offset from QNTB_REG_OUT_MW_BASE + o * QNTB_REG_OUT_MW_STRIDE).
+ * Outbound window o reaches one peer: o < PORTS - 1 is a low window (BAR2)
+ * to pidx o, the others are high windows (BAR4) to pidx K - 1 - o. At the
+ * target it lands in inbound slot (the sender's pidx there, o).
+ */
+#define QNTB_OUT_MW_BAR         0x00
+#define QNTB_OUT_MW_TARGET      0x04    /* QNTB_OUT_MW_TARGET_* */
+#define QNTB_OUT_MW_OFFSET      0x08    /* in the BAR, LO, HI */
+#define QNTB_OUT_MW_SIZE        0x10    /* LO, HI */
+#define QNTB_OUT_MW_TARGET_PIDX 0xFFu   /* the peer it reaches */
+#define QNTB_OUT_MW_TARGET_WIN_SHIFT 8  /* the slot window there (= o) */
 
 /* PEER_CFG */
 #define QNTB_PEER_CFG_MW        (1u << 0)

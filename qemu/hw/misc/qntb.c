@@ -10,7 +10,9 @@
  * switch. Port p listens on <dir>/port<p>.sock, connects to every lower
  * port and accepts the higher ones; a connection names its peer with its
  * first message (HELLO v3). Other PCI device ID, VERSION 0.4,
- * FEATURES.FABRIC, per-peer registers from 0x800 up.
+ * FEATURES.FABRIC, per-peer registers from 0x800 up. Each outbound window
+ * reaches one fixed peer, and each peer has its own inbound slots (see
+ * qntb_out_kind() and the OUT_MW/IN_MW registers).
  *
  * Objects: QntbState holds what is device-wide (BAR0 registers, local
  * doorbells and spads, inbound windows, DMA, MSI-X). A QntbPeer is another
@@ -1219,9 +1221,9 @@ static void qntb_send_hello(QntbConn *c)
     QntbHelloV3 h = {
         .h = {
             .version = s->fabric ? QNTB_PROTO_FABRIC : QNTB_PROTO_VERSION,
-            .mw_count = s->mw_count,
-            .mw_size = { s->mw_count > 0 ? s->mw_size[0] : 0,
-                         s->mw_count > 1 ? s->mw_size[1] : 0 },
+            .mw_count = s->n_out,
+            .mw_size = { s->n_out > 0 ? s->mw_size[0] : 0,
+                         s->n_out > 1 ? s->mw_size[1] : 0 },
             .spads = s->spads,
             .doorbells = s->doorbells,
             .flags = s->fast_local ? QNTB_HELLO_FAST_MW : 0,
@@ -2141,6 +2143,11 @@ static uint32_t qntb_mw_target(QntbPeer *p, uint32_t tag, uint32_t i,
     if (i >= s->n_out || n == 0) {
         return QNTB_DMA_ERR_MW;
     }
+    if (!qntb_slot_live(s, p, i)) {
+        /* the sender's window i does not reach us: not for us to take */
+        s->dev_status |= QNTB_DEV_BAD_ACCESS;
+        return QNTB_DMA_ERR_MW;
+    }
     mw = qntb_slot(s, p, i);
     if (!mw->enabled || off >= mw->xlat_size || n > mw->xlat_size - off) {
         qntb_peer_dropped(p);
@@ -2239,9 +2246,10 @@ static uint32_t qntb_cfg_diff(QntbState *s, const QntbHello *h)
 {
     uint32_t d = 0;
 
-    if (h->mw_count != s->mw_count ||
-        (s->mw_count > 0 && h->mw_size[0] != s->mw_size[0]) ||
-        (s->mw_count > 1 && h->mw_size[1] != s->mw_size[1])) {
+    /* fabric: n_out = K, and both sizes are used */
+    if (h->mw_count != s->n_out ||
+        (s->n_out > 0 && h->mw_size[0] != s->mw_size[0]) ||
+        (s->n_out > 1 && h->mw_size[1] != s->mw_size[1])) {
         d |= QNTB_PEER_CFG_MW;
     }
     if (h->spads != s->spads) {
@@ -3558,9 +3566,73 @@ static void qntb_reset_bar0(QntbState *s)
     }
 }
 
+/*
+ * Under lock: a register of the MW block of inbound slot (@p, @w). Two-node
+ * mode: MW[w], which also describes outbound window w (BAR, SIZE). Fabric
+ * mode: IN_MW[pidx][w], where BAR reads 0 (OUT_MW describes the outbound
+ * windows) and SIZE is the size of the sender's window w.
+ */
+static uint32_t qntb_mw_reg_read(QntbState *s, QntbPeer *p, unsigned w,
+                                 uint32_t field)
+{
+    QntbMw *mw = qntb_slot(s, p, w);
+    uint64_t size = qntb_out_size(s, w);
+
+    switch (field) {
+    case QNTB_MW_BAR:
+        return s->fabric ? 0 : w == 0 ? QNTB_BAR_MW0 : QNTB_BAR_MW1;
+    case QNTB_MW_SIZE:          return (uint32_t)size;
+    case QNTB_MW_SIZE + 4:      return size >> 32;
+    case QNTB_MW_XLAT_ALIGN:    return qntb_slot_align(s, w);
+    case QNTB_MW_XLAT_SIZE_ALIGN: return 4 * KiB;
+    case QNTB_MW_XLAT_ADDR:     return (uint32_t)mw->xlat_addr;
+    case QNTB_MW_XLAT_ADDR + 4: return mw->xlat_addr >> 32;
+    case QNTB_MW_XLAT_SIZE:     return (uint32_t)mw->xlat_size;
+    case QNTB_MW_XLAT_SIZE + 4: return mw->xlat_size >> 32;
+    case QNTB_MW_XLAT_CTRL:     return mw->enabled ? QNTB_XLAT_ENABLE : 0;
+    case QNTB_MW_XLAT_STATUS:
+        return (mw->enabled ? QNTB_XLAT_ACTIVE : 0) |
+               (mw->err ? QNTB_XLAT_ERR : 0);
+    default:                    return 0;
+    }
+}
+
+/* Under lock, fabric mode: a register of OUT_MW[@o]. */
+static uint32_t qntb_out_mw_read(QntbState *s, unsigned o, uint32_t field)
+{
+    uint64_t off = qntb_out_offset(s, o), size = qntb_out_size(s, o);
+
+    switch (field) {
+    case QNTB_OUT_MW_BAR:
+        return qntb_out_kind(s, o) ? QNTB_BAR_MW1 : QNTB_BAR_MW0;
+    case QNTB_OUT_MW_TARGET:
+        return qntb_out_pidx(s, o) | o << QNTB_OUT_MW_TARGET_WIN_SHIFT;
+    case QNTB_OUT_MW_OFFSET:    return (uint32_t)off;
+    case QNTB_OUT_MW_OFFSET + 4: return off >> 32;
+    case QNTB_OUT_MW_SIZE:      return (uint32_t)size;
+    case QNTB_OUT_MW_SIZE + 4:  return size >> 32;
+    default:                    return 0;
+    }
+}
+
 /* Under lock, fabric mode: the registers from 0x800 up (0 if none). */
 static uint32_t qntb_fabric_read(QntbState *s, uint32_t off)
 {
+    if (off >= QNTB_REG_IN_MW_BASE && off < QNTB_REG_IN_MW_BASE +
+        QNTB_REG_IN_MW_STRIDE * s->n_peers * s->n_out) {
+        unsigned k = (off - QNTB_REG_IN_MW_BASE) / QNTB_REG_IN_MW_STRIDE;
+
+        return qntb_mw_reg_read(s, &s->peers[k / s->n_out], k % s->n_out,
+                                (off - QNTB_REG_IN_MW_BASE) %
+                                QNTB_REG_IN_MW_STRIDE);
+    }
+    if (off >= QNTB_REG_OUT_MW_BASE &&
+        off < QNTB_REG_OUT_MW_BASE + QNTB_REG_OUT_MW_STRIDE * s->n_out) {
+        return qntb_out_mw_read(s, (off - QNTB_REG_OUT_MW_BASE) /
+                                QNTB_REG_OUT_MW_STRIDE,
+                                (off - QNTB_REG_OUT_MW_BASE) %
+                                QNTB_REG_OUT_MW_STRIDE);
+    }
     if (off >= QNTB_REG_PEER_BASE &&
         off < QNTB_REG_PEER_BASE + QNTB_REG_PEER_STRIDE * s->n_peers) {
         QntbPeer *p = &s->peers[(off - QNTB_REG_PEER_BASE) /
@@ -3584,6 +3656,8 @@ static uint32_t qntb_fabric_read(QntbState *s, uint32_t off)
     case QNTB_REG_MISMATCH_MASK: return qntb_peer_mask(s, qntb_peer_mismatch);
     case QNTB_REG_PEER_LINK_CHG: return s->peer_link_chg;
     case QNTB_REG_PEER_DROP_MASK: return s->peer_drop_mask;
+    case QNTB_REG_OUT_MW_COUNT: return s->n_out;
+    case QNTB_REG_IN_MW_PER_PEER: return s->n_out;
     default:                    return 0;
     }
 }
@@ -3596,24 +3670,9 @@ static uint32_t qntb_reg_read(QntbState *s, uint32_t off)
     if (off >= QNTB_REG_MW_BASE &&
         off < QNTB_REG_MW_BASE + QNTB_REG_MW_STRIDE * s->mw_count) {
         unsigned i = (off - QNTB_REG_MW_BASE) / QNTB_REG_MW_STRIDE;
-        QntbMw *mw = &s->mw[i];
 
-        switch ((off - QNTB_REG_MW_BASE) % QNTB_REG_MW_STRIDE) {
-        case QNTB_MW_BAR:           return i == 0 ? QNTB_BAR_MW0 : QNTB_BAR_MW1;
-        case QNTB_MW_SIZE:          return (uint32_t)s->mw_size[i];
-        case QNTB_MW_SIZE + 4:      return s->mw_size[i] >> 32;
-        case QNTB_MW_XLAT_ALIGN:    return qntb_xlat_align(s, i);
-        case QNTB_MW_XLAT_SIZE_ALIGN: return 4 * KiB;
-        case QNTB_MW_XLAT_ADDR:     return (uint32_t)mw->xlat_addr;
-        case QNTB_MW_XLAT_ADDR + 4: return mw->xlat_addr >> 32;
-        case QNTB_MW_XLAT_SIZE:     return (uint32_t)mw->xlat_size;
-        case QNTB_MW_XLAT_SIZE + 4: return mw->xlat_size >> 32;
-        case QNTB_MW_XLAT_CTRL:     return mw->enabled ? QNTB_XLAT_ENABLE : 0;
-        case QNTB_MW_XLAT_STATUS:
-            return (mw->enabled ? QNTB_XLAT_ACTIVE : 0) |
-                   (mw->err ? QNTB_XLAT_ERR : 0);
-        default:                    return 0;
-        }
+        return qntb_mw_reg_read(s, qntb_peer0(s), i,
+                                (off - QNTB_REG_MW_BASE) % QNTB_REG_MW_STRIDE);
     }
     if (off >= QNTB_REG_DMA_BASE &&
         off < QNTB_REG_DMA_BASE + QNTB_REG_DMA_STRIDE * s->dma_channels) {
@@ -3721,6 +3780,39 @@ static QntbPeer *qntb_spad_peer(QntbState *s)
     return s->peer_sel < s->n_peers ? &s->peers[s->peer_sel] : NULL;
 }
 
+/* Under lock: write a register of the MW block of inbound slot (@p, @w). */
+static void qntb_mw_reg_write(QntbState *s, QntbPeer *p, unsigned w,
+                              uint32_t field, uint32_t val)
+{
+    QntbMw *mw = qntb_slot(s, p, w);
+
+    switch (field) {
+    case QNTB_MW_XLAT_ADDR:
+        if (!mw->enabled) {
+            mw->xlat_addr = deposit64(mw->xlat_addr, 0, 32, val);
+        }
+        break;
+    case QNTB_MW_XLAT_ADDR + 4:
+        if (!mw->enabled) {
+            mw->xlat_addr = deposit64(mw->xlat_addr, 32, 32, val);
+        }
+        break;
+    case QNTB_MW_XLAT_SIZE:
+        if (!mw->enabled) {
+            mw->xlat_size = deposit64(mw->xlat_size, 0, 32, val);
+        }
+        break;
+    case QNTB_MW_XLAT_SIZE + 4:
+        if (!mw->enabled) {
+            mw->xlat_size = deposit64(mw->xlat_size, 32, 32, val);
+        }
+        break;
+    case QNTB_MW_XLAT_CTRL:
+        qntb_xlat_ctrl(s, p, w, val);
+        break;
+    }
+}
+
 static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
 {
     QntbPeer *p = qntb_peer0(s);
@@ -3747,34 +3839,17 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
     }
     if (off >= QNTB_REG_MW_BASE &&
         off < QNTB_REG_MW_BASE + QNTB_REG_MW_STRIDE * s->mw_count) {
-        unsigned i = (off - QNTB_REG_MW_BASE) / QNTB_REG_MW_STRIDE;
-        QntbMw *mw = &s->mw[i];
+        qntb_mw_reg_write(s, p, (off - QNTB_REG_MW_BASE) / QNTB_REG_MW_STRIDE,
+                          (off - QNTB_REG_MW_BASE) % QNTB_REG_MW_STRIDE, val);
+        return;
+    }
+    if (s->fabric && off >= QNTB_REG_IN_MW_BASE && off < QNTB_REG_IN_MW_BASE +
+        QNTB_REG_IN_MW_STRIDE * s->n_peers * s->n_out) {
+        unsigned k = (off - QNTB_REG_IN_MW_BASE) / QNTB_REG_IN_MW_STRIDE;
 
-        switch ((off - QNTB_REG_MW_BASE) % QNTB_REG_MW_STRIDE) {
-        case QNTB_MW_XLAT_ADDR:
-            if (!mw->enabled) {
-                mw->xlat_addr = deposit64(mw->xlat_addr, 0, 32, val);
-            }
-            break;
-        case QNTB_MW_XLAT_ADDR + 4:
-            if (!mw->enabled) {
-                mw->xlat_addr = deposit64(mw->xlat_addr, 32, 32, val);
-            }
-            break;
-        case QNTB_MW_XLAT_SIZE:
-            if (!mw->enabled) {
-                mw->xlat_size = deposit64(mw->xlat_size, 0, 32, val);
-            }
-            break;
-        case QNTB_MW_XLAT_SIZE + 4:
-            if (!mw->enabled) {
-                mw->xlat_size = deposit64(mw->xlat_size, 32, 32, val);
-            }
-            break;
-        case QNTB_MW_XLAT_CTRL:
-            qntb_xlat_ctrl(s, qntb_peer0(s), i, val);
-            break;
-        }
+        qntb_mw_reg_write(s, &s->peers[k / s->n_out], k % s->n_out,
+                          (off - QNTB_REG_IN_MW_BASE) % QNTB_REG_IN_MW_STRIDE,
+                          val);
         return;
     }
     if (off >= QNTB_REG_DMA_BASE &&
@@ -4028,14 +4103,31 @@ static const MemoryRegionOps qntb_bar0_ops = {
 /* ---- MW BARs (outbound, SPEC §7.3) --------------------------------------- */
 
 /*
- * The outbound window that an access to MW BAR @b at @addr hits: its index,
- * and the offset in it. Two-node mode: the BAR is the window.
+ * Under lock: the outbound window that an access to MW BAR @b at @addr
+ * hits, its index and the offset in it. Two-node mode: the BAR is the
+ * window. Fabric mode: an access to the padding after the last window (the
+ * BAR size is a power of two), or one that runs into the next window, is
+ * dropped and sets BAD_ACCESS, like unmapped MW space.
  */
 static bool qntb_mw_decode(QntbMwBar *b, hwaddr addr, unsigned size,
                            unsigned *o, uint64_t *off)
 {
-    *o = b->idx;
-    *off = addr;
+    QntbState *s = b->s;
+    uint64_t wsize, j;
+
+    if (!s->fabric) {
+        *o = b->idx;
+        *off = addr;
+        return true;
+    }
+    wsize = s->mw_size[b->idx];
+    j = addr / wsize;
+    *off = addr % wsize;
+    if (j >= s->n_peers || *off + size > wsize) {
+        s->dev_status |= QNTB_DEV_BAD_ACCESS;
+        return false;
+    }
+    *o = b->idx ? s->n_peers + j : j;
     return true;
 }
 
@@ -4182,8 +4274,9 @@ static void qntb_reset(DeviceState *dev)
 #define QNTB_SUN_PATH_MAX sizeof(((struct sockaddr_un *)0)->sun_path)
 
 /*
- * Fabric mode: fabric=<dir>, port=<p>, ports=<N>, fabric-id. It has no
- * memory windows yet (MW_COUNT reads 0); the mw properties are ignored.
+ * Fabric mode: fabric=<dir>, port=<p>, ports=<N>, fabric-id. Windows: K =
+ * 2 (N - 1) outbound ones, mw0-size (low) and mw1-size (high); mw-count is
+ * ignored and MW_COUNT reads 0 (OUT_MW and IN_MW describe the windows).
  */
 static bool qntb_check_fabric(QntbState *s, Error **errp)
 {
@@ -4215,6 +4308,16 @@ static bool qntb_check_fabric(QntbState *s, Error **errp)
         return false;
     }
     s->mw_count = 0;
+    for (unsigned k = 0; k < QNTB_MAX_MWS; k++) {
+        uint64_t min = k ? 1 * MiB : 4 * KiB;
+
+        if (!is_power_of_2(s->mw_size[k]) || s->mw_size[k] < min ||
+            s->mw_size[k] > 1 * GiB) {
+            error_setg(errp, "qntb: mw%u-size must be a power of two "
+                       "between %" PRIu64 " and 1G", k, min);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -4431,7 +4534,7 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     }
     /* fabric: pidx i is the rank of the peer's port among the others */
     s->n_peers = s->fabric ? s->ports - 1 : 1;
-    s->n_out = s->mw_count;
+    s->n_out = s->fabric ? 2 * s->n_peers : s->mw_count;
     for (unsigned i = 0; i < s->n_peers; i++) {
         s->peers[i].s = s;
         s->peers[i].idx = i;
@@ -4450,13 +4553,16 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     memory_region_init(&s->bar1, OBJECT(s), "qntb-msix", QNTB_BAR1_SIZE);
     pci_register_bar(pd, QNTB_BAR_MSIX, PCI_BASE_ADDRESS_SPACE_MEMORY,
                      &s->bar1);
-    for (unsigned i = 0; i < s->mw_count; i++) {
+    /* fabric: the N - 1 low windows in BAR2, the high ones in BAR4 */
+    for (unsigned i = 0; i < (s->fabric ? QNTB_MAX_MWS : s->mw_count); i++) {
         QntbMwBar *b = &s->mwbar[i];
+        uint64_t size = s->fabric ? pow2ceil(s->n_peers * s->mw_size[i]) :
+                        s->mw_size[i];
 
         b->s = s;
         b->idx = i;
         memory_region_init_io(&b->mr, OBJECT(s), &qntb_mw_ops, b,
-                              i ? "qntb-mw1" : "qntb-mw0", s->mw_size[i]);
+                              i ? "qntb-mw1" : "qntb-mw0", size);
         pci_register_bar(pd, i ? QNTB_BAR_MW1 : QNTB_BAR_MW0, mw_type, &b->mr);
     }
     if (!qntb_fast_init(s, errp)) {
