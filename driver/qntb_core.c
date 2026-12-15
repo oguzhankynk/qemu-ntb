@@ -447,6 +447,18 @@ static int qntb_peer_port_idx(struct ntb_dev *ntb, int port)
 /*
  * PEER_SEL selects the peer that PEER_SPAD reaches. Select and access under
  * one lock: callers include hrtimer and hardirq context.
+ *
+ * Read latency: like every BAR0 read, a PEER_SPAD read is a barrier (SPEC
+ * §4). The device first waits for each peer that still has a posted write
+ * of ours in flight (after a peer doorbell: every peer that is up), then
+ * for the selected peer's answer. A peer that has stopped answering holds
+ * the read until the device's call deadline (QEMU device: call-timeout-ms,
+ * 2.5 s by default in fabric mode) and is then dropped, so the worst case
+ * is the number of stalled peers times that deadline. Here the wait runs
+ * with interrupts off, and other CPUs spin on peer_sel_lock meanwhile. That
+ * is safe with the default lockup and RCU stall timeouts (10 s and more),
+ * not with a watchdog_thresh of 1-2 s or short expedited RCU stall timeouts
+ * (SPEC Annex A).
  */
 static u32 qntb_fabric_peer_spad_read(struct ntb_dev *ntb, int pidx, int sidx)
 {
