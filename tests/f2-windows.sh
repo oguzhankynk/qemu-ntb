@@ -18,12 +18,19 @@
 #   through each window to every peer, then reads it back; the receiver
 #   finds it in the slot.
 # - N = 4: the BAR padding after the last window reads all ones.
+# TEST_ARGS="<vm> replace": then the harness replaces that VM (not port 0)
+# while every peer has its windows to it open and mapped. Its new boot
+# opens its low slots again; every peer writes through its low window to
+# it (a new session: new grants) and it writes back through its own low
+# windows into the slots the peers still have open; both sides check.
 ME="$1"
 SHARE=/mnt/share
 SYNC=$SHARE/sync
 RES=$SHARE/result-$ME.txt
 FAILS=0
-: > "$RES"
+BOOT=$(cat $SYNC/$ME.boot)
+# a restarted VM keeps the lines (and failures) of its earlier boot
+if [ "$BOOT" = 1 ]; then : > "$RES"; else FAILS=$(grep -c '^FAIL' "$RES"); fi
 log()  { echo "[$ME] $*"; echo "$*" >> "$RES"; }
 pass() { log "PASS $*"; }
 fail() { log "FAIL $*"; FAILS=$((FAILS + 1)); }
@@ -42,7 +49,46 @@ pidx_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 - 1)); fi; }
 port_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 + 1)); fi; }
 # our pidx at port $1
 me_at() { if [ "$P" -lt "$1" ]; then echo "$P"; else echo $((P - 1)); fi; }
-log "fabric: $ME port $P of $N, K=$K"
+set -- $(cat $SHARE/test-args)
+VICTIM=${1:-}; MODE=${2:-}
+VP=-1; n=0; for v in $ALL; do [ "$v" = "$VICTIM" ] && VP=$n; n=$((n + 1)); done
+log "fabric: $ME port $P of $N, K=$K, boot $BOOT${MODE:+, $MODE $VICTIM}"
+# pattern <from port> <to port> <lo|hi>: 32 bytes
+pat() { printf 'f2w %d->%d %s ......................' "$1" "$2" "$3" | cut -c1-32; }
+rd() { dd if="$1" bs=32 count=1 2>/dev/null; }
+pat2() { printf 'f2w-r %d->%d ......................' "$1" "$2" | cut -c1-32; }
+
+# The replaced VM's new boot: open the low slots again and exchange data
+if [ "$BOOT" != 1 ]; then
+    modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && modprobe ntb_tool || fail "modules"
+    D=$(ls -d /sys/kernel/debug/ntb_tool/* | head -n 1)
+    echo Y > $D/link
+    i=0; while [ $i -lt $NP ]; do
+        timeout 60 sh -c "echo Y > $D/peer$i/link_event" || fail "boot $BOOT: peer$i link not up"
+        echo 65536 > $D/peer$i/mw_trans$(me_at $(port_of $i)) || fail "boot $BOOT: peer$i mw_trans"
+        echo "0:65536" > $D/peer$i/peer_mw_trans$i || fail "boot $BOOT: peer$i peer_mw_trans$i"
+        i=$((i + 1))
+    done
+    barrier rejoined
+    barrier rsent
+    i=0; while [ $i -lt $NP ]; do
+        q=$(port_of $i); w=$(me_at $q); r=$(rd $D/peer$i/mw$w)
+        [ "$r" = "$(pat2 $q $P)" ] && pass "boot $BOOT: port $q -> port $P through the new session" ||
+            fail "boot $BOOT: port $q -> port $P: slot ($i,$w) holds '$r'"
+        printf '%s' "$(pat2 $P $q)" > $D/peer$i/peer_mw$i || fail "boot $BOOT: write peer_mw$i"
+        i=$((i + 1))
+    done
+    cat $D/db > /dev/null
+    barrier rback
+    barrier rdone
+    i=0; while [ $i -lt $NP ]; do
+        echo "0:0" > $D/peer$i/peer_mw_trans$i; echo 0 > $D/peer$i/mw_trans$(me_at $(port_of $i))
+        i=$((i + 1))
+    done
+    rmmod ntb_tool && rmmod ntb_hw_qntb || fail "rmmod"
+    log "RESULT: $FAILS failures"
+    exit 0
+fi
 
 modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && modprobe ntb_tool || fail "modules"
 D=$(ls -d /sys/kernel/debug/ntb_tool/* | head -n 1)
@@ -63,9 +109,6 @@ i=0; while [ $i -lt $NP ]; do
 done
 barrier up
 
-# pattern <from port> <to port> <lo|hi>: 32 bytes
-pat() { printf 'f2w %d->%d %s ......................' "$1" "$2" "$3" | cut -c1-32; }
-rd() { dd if="$1" bs=32 count=1 2>/dev/null; }
 
 # ---- open the live low slot of every peer (64 KiB)
 i=0; while [ $i -lt $NP ]; do
@@ -182,7 +225,34 @@ if [ $((NP & (NP - 1))) != 0 ] && command -v devmem > /dev/null; then
         esac
     done
 fi
-barrier done
+if [ "$MODE" = replace ]; then
+    if [ "$ME" = "$VICTIM" ]; then
+        touch $SYNC/$ME.replace
+        sleep 600                   # the harness stops and kills this QEMU
+        exit 0
+    fi
+    VI=$(pidx_of $VP)
+    timeout 90 sh -c "echo N > $D/peer$VI/link_event" && pass "peer$VI ($VICTIM) went down (replaced)" ||
+        fail "peer$VI ($VICTIM) did not go down"
+    timeout 120 sh -c "echo Y > $D/peer$VI/link_event" && pass "peer$VI ($VICTIM) up again" ||
+        fail "peer$VI ($VICTIM) did not come back"
+    barrier rejoined
+    # our windows to it are still mapped by ntb_tool; the device needs
+    # new grants from the new session
+    printf '%s' "$(pat2 $P $VP)" > $D/peer$VI/peer_mw$VI || fail "write peer_mw$VI"
+    r=$(rd $D/peer$VI/peer_mw$VI)
+    [ "$r" = "$(pat2 $P $VP)" ] && pass "port $P -> port $VP: low window read back after the replace" ||
+        fail "port $P -> port $VP: low window read back '$r' after the replace"
+    cat $D/db > /dev/null
+    barrier rsent
+    barrier rback
+    w=$(me_at $VP); r=$(rd $D/peer$VI/mw$w)
+    [ "$r" = "$(pat2 $VP $P)" ] && pass "port $VP -> port $P: slot ($VI,$w) holds the new session's data" ||
+        fail "port $VP -> port $P: slot ($VI,$w) holds '$r'"
+    barrier rdone
+else
+    barrier done
+fi
 
 # Close the windows first: the kernel's ntb_tool oopses when it is removed
 # with outbound windows mapped (tool_clear_mws, see tests/p5-ntb_tool-uaf.sh).
