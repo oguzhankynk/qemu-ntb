@@ -300,6 +300,19 @@ peer_enabled(struct side *s)
 
 static uint64_t next_link_check_ms;     /* 0: none pending */
 
+/* the end of side @s's hold-off after a drop, 0 if it is not held off */
+static uint64_t
+held_until(struct side *s, uint64_t now)
+{
+    uint64_t at = s->down_since_ms + LINK_DWELL_MS;
+
+    return s->down_since_ms && now < at ? at : 0;
+}
+
+/*
+ * The hold-off belongs to the link (SPEC §6.1): a side does not come up
+ * while either side is held off, so both come up in the same pass.
+ */
 static void
 update_link(struct ntbd *nd)
 {
@@ -308,10 +321,10 @@ update_link(struct ntbd *nd)
     for (int i = 0; i < 2; i++) {
         struct side *s = &nd->side[i];
         bool want = (s->link_ctrl & QNTB_LINK_ENABLE) && peer_enabled(s);
+        uint64_t h0 = held_until(s, now), h1 = held_until(peer_of(s), now);
 
-        if (want && !s->up && s->down_since_ms &&
-            now - s->down_since_ms < LINK_DWELL_MS) {
-            uint64_t at = s->down_since_ms + LINK_DWELL_MS;
+        if (want && !s->up && (h0 || h1)) {
+            uint64_t at = h0 > h1 ? h0 : h1;
 
             if (!next_link_check_ms || at < next_link_check_ms) {
                 next_link_check_ms = at;
