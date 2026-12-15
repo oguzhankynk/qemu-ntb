@@ -146,6 +146,30 @@ bits pending when the driver is removed are gone after it is loaded again.
 The peer scratchpad ops return all ones or -EINVAL for a bad index
 (`ntb_linkrec`'s `badidx` file).
 
+`tests/f2-windows.sh` checks the memory windows. A fabric device has
+K = 2 (N - 1) outbound windows: low window o (o < N - 1) reaches pidx o,
+high window o reaches pidx K - 1 - o, and window o lands at the target in
+the slot `(sender's pidx there, o)`. For every ordered pair of ports, the
+receiver opens its slot for the sender (`peer<pidx>/mw_trans<o>`), the
+sender writes through `peer<pidx>/peer_mw<o>` and reads it back, and the
+receiver finds the data in the slot; a write to a slot that is not open is
+dropped. Then `qntb_dmaclient` copies 4 KiB through every window and back.
+With four VMs the padding at the end of BAR2 and BAR4 reads all ones. Each
+VM logs how long a 256 KiB write through a high window takes: a few
+milliseconds with fast-mw, seconds without. `TEST_ARGS="<vm> replace"`
+then replaces that VM while the others keep their windows to it mapped;
+its new boot opens its slots again and data must flow both ways through
+the new session.
+
+`tests/f4-msi.sh` runs `ntb_msi` with `ntb_msi_test`. With
+`TEST_ARGS=stock` the kernel's module is used. It rings `BIT(own port)`
+but reads bit b as pidx b, so at port P the peer with pidx P never becomes
+ready; the test checks exactly that. `TEST_ARGS=fix` loads a module given
+with `EXTRA_SHARE` (named `ntb_msi_test-fix*.ko`) that maps the bit
+through `ntb_peer_port_idx()`, and every peer must become ready. Every VM
+then triggers every interrupt of each peer it found ready, and each
+interrupt must fire once per such sender.
+
 `tests/f3-pingpong.sh` runs the stock `ntb_pingpong` on every port: each port
 pings the next higher port (the highest the lowest) through peer
 scratchpad 0 and doorbell `BIT(port)`. Every port's count must advance,
