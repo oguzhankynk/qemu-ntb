@@ -100,6 +100,7 @@
 #include "system/memory.h"
 #include "system/ramblock.h"
 #include "system/kvm.h"
+#include "system/system.h"
 #include "qemu/memfd.h"
 #include "qom/object.h"
 #include <sys/socket.h>
@@ -124,6 +125,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 /* call-timeout-ms: fabric default; two-node: 0 (none), as before it existed */
 #define QNTB_CALL_DEADLINE_MS 2500
 #define QNTB_CALL_DEADLINE_MAX 60000
+#define QNTB_LOG_MAX        256             /* log lines queued, then dropped */
 #define QNTB_PING_MS        500
 #define QNTB_MAX_PAYLOAD    (QNTB_DMA_CHUNK + 64)
 #define QNTB_TX_LIMIT       (32 * MiB)      /* unsent bytes: peer is stuck */
@@ -270,6 +272,7 @@ typedef enum {
 typedef struct QntbLogLine {
     QSIMPLEQ_ENTRY(QntbLogLine) next;
     QntbLogLevel level;
+    int64_t ms;                 /* when it was queued (qntb_now_ms) */
     char *text;
 } QntbLogLine;
 
@@ -620,7 +623,10 @@ struct QntbState {
     /* log lines for the main loop, printed by log_bh */
     QemuMutex log_lock;
     QSIMPLEQ_HEAD(, QntbLogLine) log_q;
+    unsigned log_n;             /* lines in log_q, at most QNTB_LOG_MAX */
+    unsigned log_dropped;       /* lines not queued since the last print */
     QEMUBH *log_bh;
+    Notifier log_exit;          /* prints what is left when QEMU exits */
 };
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -786,49 +792,85 @@ static bool qntb_ram_rw(QntbState *s, uint64_t addr, void *buf, uint64_t len,
 
 /* ---- logging ------------------------------------------------------------ */
 
-/* Any thread, any lock held: queue a line for the main loop. */
+/*
+ * Any thread, any lock held: queue a line for the main loop. At most
+ * QNTB_LOG_MAX lines wait (the main loop may wait for a vCPU that holds the
+ * BQL); more are counted and the count is printed.
+ */
 static void G_GNUC_PRINTF(3, 4) qntb_log(QntbState *s, QntbLogLevel level,
                                          const char *fmt, ...)
 {
-    QntbLogLine *l = g_new(QntbLogLine, 1);
+    QntbLogLine *l;
     va_list ap;
 
+    qemu_mutex_lock(&s->log_lock);
+    if (s->log_n >= QNTB_LOG_MAX) {
+        s->log_dropped++;
+        qemu_mutex_unlock(&s->log_lock);
+        return;
+    }
+    s->log_n++;
+    qemu_mutex_unlock(&s->log_lock);
+
+    l = g_new(QntbLogLine, 1);
     va_start(ap, fmt);
     l->text = g_strdup_vprintf(fmt, ap);
     va_end(ap);
     l->level = level;
+    l->ms = qntb_now_ms();
     qemu_mutex_lock(&s->log_lock);
     QSIMPLEQ_INSERT_TAIL(&s->log_q, l, next);
     qemu_mutex_unlock(&s->log_lock);
     qemu_bh_schedule(s->log_bh);
 }
 
-/* Main loop: print the queued lines, in the order they were queued. */
+/*
+ * Main loop: print the queued lines, in the order they were queued. A line
+ * printed late says when it happened (-msg timestamp=on shows the print).
+ */
 static void qntb_log_bh(void *opaque)
 {
     QntbState *s = opaque;
     QSIMPLEQ_HEAD(, QntbLogLine) q = QSIMPLEQ_HEAD_INITIALIZER(q);
     QntbLogLine *l;
+    unsigned dropped;
+    int64_t now = qntb_now_ms();
 
     qemu_mutex_lock(&s->log_lock);
     QSIMPLEQ_CONCAT(&q, &s->log_q);
+    s->log_n = 0;
+    dropped = s->log_dropped;
+    s->log_dropped = 0;
     qemu_mutex_unlock(&s->log_lock);
     while ((l = QSIMPLEQ_FIRST(&q))) {
+        g_autofree char *late = now - l->ms >= 100 ?
+            g_strdup_printf(" (%" PRId64 " ms ago)", now - l->ms) : NULL;
+
         QSIMPLEQ_REMOVE_HEAD(&q, next);
         switch (l->level) {
         case QNTB_LOG_INFO:
-            info_report("%s", l->text);
+            info_report("%s%s", l->text, late ?: "");
             break;
         case QNTB_LOG_WARN:
-            warn_report("%s", l->text);
+            warn_report("%s%s", l->text, late ?: "");
             break;
         default:
-            error_report("%s", l->text);
+            error_report("%s%s", l->text, late ?: "");
             break;
         }
         g_free(l->text);
         g_free(l);
     }
+    if (dropped) {
+        warn_report("qntb: %u log lines dropped (more than %d waiting)",
+                    dropped, QNTB_LOG_MAX);
+    }
+}
+
+/* QEMU exits without unrealizing the device: print what is still queued. */
+static void qntb_log_exit(Notifier *n, void *data)
+{
+    qntb_log_bh(container_of(n, QntbState, log_exit));
 }
 
 /* ---- interrupts --------------------------------------------------------- */
@@ -4691,6 +4733,8 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     QSIMPLEQ_INIT(&s->log_q);
     s->log_bh = qemu_bh_new_guarded(qntb_log_bh, s,
                                     &DEVICE(s)->mem_reentrancy_guard);
+    s->log_exit.notify = qntb_log_exit;
+    qemu_add_exit_notifier(&s->log_exit);
     qemu_mutex_init(&s->lock);
     qemu_mutex_init(&s->tx_lock);
     qemu_mutex_init(&s->q_lock);
@@ -4771,6 +4815,7 @@ static void qntb_exit(PCIDevice *pd)
     qemu_bh_delete(s->irq_bh);
     qemu_bh_delete(s->fast_bh);
     qntb_log_bh(s);                 /* no thread is left to queue more */
+    qemu_remove_exit_notifier(&s->log_exit);
     qemu_bh_delete(s->log_bh);
     qntb_fast_exit(s);
     g_free(s->dma_buf);
