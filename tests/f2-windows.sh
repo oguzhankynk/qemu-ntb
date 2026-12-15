@@ -9,20 +9,27 @@
 #   windows to every peer (peer_mw_trans) and writes a pattern through
 #   each; it reads the low one back through the window.
 # - Each receiver finds the low pattern of every sender in that sender's
-#   slot. The high slot was not open: the high write was dropped, and the
-#   slot reads zero once it is opened.
+#   slot. The high slot was not open: the high write was dropped (the
+#   receiver's PEER_DROP_MASK has every sender's bit), and the slot reads
+#   zero once it is opened.
 # - Then the high slots: written, read back by the sender, found by the
-#   receiver. A 256 KiB write through each high window is timed (direct
-#   stores with fast-mw, a trap per store without).
+#   receiver. A 256 KiB write through each high window is timed: with
+#   fast-mw (out/share/fast-mw) it must take under 250 ms (direct stores;
+#   a trap per store takes seconds).
 # - Window DMA: a dmaengine client (tests/kmod/qntb_dmaclient) copies 4 KiB
 #   through each window to every peer, then reads it back; the receiver
 #   finds it in the slot.
-# - N = 4: the BAR padding after the last window reads all ones.
+# - Once every window is closed again (devmem, needed): when N - 1 is not
+#   a power of two, a read of the BAR padding after the last window
+#   returns all ones and sets BAD_ACCESS. (An access across the end of a
+#   window cannot be made from a guest: windows are page aligned, and the
+#   CPU splits an access that crosses a page into one per page.)
 # TEST_ARGS="<vm> replace": then the harness replaces that VM (not port 0)
 # while every peer has its windows to it open and mapped. Its new boot
 # opens its low slots again; every peer writes through its low window to
-# it (a new session: new grants) and it writes back through its own low
-# windows into the slots the peers still have open; both sides check.
+# it (a new session: new grants; with fast-mw a timed 64 KiB write must
+# take under 100 ms) and it writes back through its own low windows into
+# the slots the peers still have open; both sides check.
 ME="$1"
 SHARE=/mnt/share
 SYNC=$SHARE/sync
@@ -57,11 +64,32 @@ log "fabric: $ME port $P of $N, K=$K, boot $BOOT${MODE:+, $MODE $VICTIM}"
 pat() { printf 'f2w %d->%d %s ......................' "$1" "$2" "$3" | cut -c1-32; }
 rd() { dd if="$1" bs=32 count=1 2>/dev/null; }
 pat2() { printf 'f2w-r %d->%d ......................' "$1" "$2" | cut -c1-32; }
+FAST=$(cat $SHARE/fast-mw 2>/dev/null)
+# BAR0 registers through devmem: <offset> [value]
+reg() { bar0=$(($(sed -n 1p $DEV/resource | cut -d' ' -f1))); devmem $((bar0 + $1)) 32 $2; }
+# timed_write <file> <KiB> <limit ms> <what>: with fast-mw, fail if slower
+# (a second try after 1 s: the grant may still be on its way)
+timed_write() {
+    for try in 1 2; do
+        t0=$(now_ms)
+        dd if=/dev/zero of=$1 bs=1024 count=$2 2>/dev/null || fail "$4: write"
+        t1=$(now_ms)
+        [ "$FAST" != on ] || [ $((t1 - t0)) -lt $3 ] && break
+        sleep 1
+    done
+    if [ "$FAST" = on ]; then
+        [ $((t1 - t0)) -lt $3 ] && pass "$4: $2 KiB in $((t1 - t0)) ms, the fast path" ||
+            fail "$4: $2 KiB took $((t1 - t0)) ms with fast-mw, want under $3"
+    else
+        log "INFO $4: $2 KiB in $((t1 - t0)) ms (fast-mw $FAST)"
+    fi
+}
 
 # The replaced VM's new boot: open the low slots again and exchange data
 if [ "$BOOT" != 1 ]; then
     modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && modprobe ntb_tool || fail "modules"
     D=$(ls -d /sys/kernel/debug/ntb_tool/* | head -n 1)
+    DEV=$(ls -d /sys/bus/pci/drivers/ntb_hw_qntb/0000:* | head -n 1)
     echo Y > $D/link
     i=0; while [ $i -lt $NP ]; do
         timeout 60 sh -c "echo Y > $D/peer$i/link_event" || fail "boot $BOOT: peer$i link not up"
@@ -85,6 +113,7 @@ if [ "$BOOT" != 1 ]; then
         echo "0:0" > $D/peer$i/peer_mw_trans$i; echo 0 > $D/peer$i/mw_trans$(me_at $(port_of $i))
         i=$((i + 1))
     done
+    touch $SYNC/$ME.closed          # the others check unmapped accesses
     rmmod ntb_tool && rmmod ntb_hw_qntb || fail "rmmod"
     log "RESULT: $FAILS failures"
     exit 0
@@ -92,6 +121,8 @@ fi
 
 modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && modprobe ntb_tool || fail "modules"
 D=$(ls -d /sys/kernel/debug/ntb_tool/* | head -n 1)
+DEV=$(ls -d /sys/bus/pci/drivers/ntb_hw_qntb/0000:* | head -n 1)
+command -v devmem > /dev/null || fail "no devmem in the guest (register checks)"
 
 # ---- counts
 ok=1; i=0
@@ -116,6 +147,7 @@ i=0; while [ $i -lt $NP ]; do
     echo 65536 > $D/peer$i/mw_trans$w || fail "peer$i mw_trans$w"
     i=$((i + 1))
 done
+reg 0x824 0xffffffff            # PEER_DROP_MASK: start clean
 barrier lowopen
 
 # ---- send: both windows to every peer
@@ -134,6 +166,10 @@ cat $D/db > /dev/null           # a BAR0 read: posted writes are applied
 barrier sentlow
 
 # ---- receive: the low pattern is there, the high write was dropped
+dm=$(($(reg 0x824))); all=$(( (1 << NP) - 1 ))
+[ $dm = $all ] && pass "PEER_DROP_MASK $(printf %#x $dm): the write of every peer to a closed slot was dropped" ||
+    fail "PEER_DROP_MASK $(printf %#x $dm), want $(printf %#x $all)"
+reg 0x824 0xffffffff
 i=0; while [ $i -lt $NP ]; do
     q=$(port_of $i); w=$(me_at $q); hw=$((K - 1 - w))
     r=$(rd $D/peer$i/mw$w)
@@ -154,11 +190,7 @@ i=0; while [ $i -lt $NP ]; do
     r=$(rd $D/peer$i/peer_mw$hi)
     [ "$r" = "$(pat $P $q hi)" ] && pass "port $P -> port $q: high window $hi read back" ||
         fail "port $P -> port $q: high window $hi read back '$r'"
-    t0=$(now_ms)
-    dd if=/dev/zero of=$D/peer$i/peer_mw$hi bs=65536 count=4 seek=0 2>/dev/null ||
-        fail "256 KiB through peer_mw$hi"
-    t1=$(now_ms)
-    log "INFO port $P -> port $q: 256 KiB through high window $hi in $((t1 - t0)) ms"
+    timed_write $D/peer$i/peer_mw$hi 256 250 "port $P -> port $q: high window $hi"
     printf '%s' "$(pat $P $q hi)" > $D/peer$i/peer_mw$hi
     i=$((i + 1))
 done
@@ -207,24 +239,6 @@ i=0; while [ $i -lt $NP ]; do
     i=$((i + 1))
 done
 
-# ---- BAR padding (N - 1 not a power of two): reads all ones
-if [ $((NP & (NP - 1))) != 0 ] && command -v devmem > /dev/null; then
-    dev=$(ls -d /sys/bus/pci/drivers/ntb_hw_qntb/0000:* | head -n 1)
-    for bar in 2 4; do
-        line=$(sed -n "$((bar + 1))p" $dev/resource)
-        start=$(($(echo $line | cut -d' ' -f1))); end=$(($(echo $line | cut -d' ' -f2)))
-        size=$(( (end - start + 1) ))
-        # the BAR is NP windows rounded up to a power of two
-        c=1; while [ $c -lt $NP ]; do c=$((c * 2)); done
-        ws=$((size / c)); pad=$((start + NP * ws))
-        r=$(devmem $pad 32 2>/dev/null)
-        case "$r" in
-        0xFFFFFFFF|0xffffffff) pass "BAR$bar padding at +$(printf %#x $((NP * ws))) reads all ones" ;;
-        "") log "INFO BAR$bar padding: devmem not allowed" ;;
-        *) fail "BAR$bar padding reads $r" ;;
-        esac
-    done
-fi
 if [ "$MODE" = replace ]; then
     if [ "$ME" = "$VICTIM" ]; then
         touch $SYNC/$ME.replace
@@ -239,6 +253,7 @@ if [ "$MODE" = replace ]; then
     barrier rejoined
     # our windows to it are still mapped by ntb_tool; the device needs
     # new grants from the new session
+    timed_write $D/peer$VI/peer_mw$VI 64 100 "port $P -> port $VP: low window after the replace"
     printf '%s' "$(pat2 $P $VP)" > $D/peer$VI/peer_mw$VI || fail "write peer_mw$VI"
     r=$(rd $D/peer$VI/peer_mw$VI)
     [ "$r" = "$(pat2 $P $VP)" ] && pass "port $P -> port $VP: low window read back after the replace" ||
@@ -262,6 +277,32 @@ i=0; while [ $i -lt $NP ]; do
     for x in $w $((K - 1 - w)); do echo 0 > $D/peer$i/mw_trans$x; done
     i=$((i + 1))
 done
+barrier closed
+
+# ---- accesses outside the windows, now that none is mapped
+# bad_read <addr> <width> <what>: all ones and BAD_ACCESS
+bad_read() {
+    reg 0xc 0xffffffff
+    r=$(devmem $1 $2 2>&1)
+    st=$(($(reg 0xc)))
+    reg 0xc 0xffffffff
+    case "$r" in
+    0xFFFFFFFF|0xffffffff|0xFFFFFFFFFFFFFFFF|0xffffffffffffffff) ok=1 ;;
+    *) ok=0 ;;
+    esac
+    [ $ok = 1 ] && [ $((st & 1)) = 1 ] && pass "$3 reads all ones, BAD_ACCESS set" ||
+        fail "$3 reads '$r', DEV_STATUS $(printf %#x $st), want all ones and BAD_ACCESS"
+}
+if command -v devmem > /dev/null; then
+    c=1; while [ $c -lt $NP ]; do c=$((c * 2)); done
+    for bar in 2 4; do
+        line=$(sed -n "$((bar + 1))p" $DEV/resource)
+        start=$(($(echo $line | cut -d' ' -f1))); end=$(($(echo $line | cut -d' ' -f2)))
+        ws=$(( (end - start + 1) / c ))      # NP windows rounded up to a power of two
+        [ $((NP & (NP - 1))) != 0 ] &&
+            bad_read $((start + NP * ws)) 32 "BAR$bar padding at +$(printf %#x $((NP * ws)))"
+    done
+fi
 rmmod ntb_tool && rmmod ntb_hw_qntb || fail "rmmod"
 [ $FAILS = 0 ] && pass "modules removed"
 log "RESULT: $FAILS failures"
