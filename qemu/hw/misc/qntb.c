@@ -452,6 +452,7 @@ struct QntbPeer {
     uint32_t peer_accept;
     bool peer_fast;             /* the peer maps what we grant */
     bool refuse_logged;         /* fabric: an identity refusal was logged */
+    bool bad_slot_logged;       /* a window access to a dead slot was logged */
     /* state-lag-ms: peer enable states not applied yet */
     struct { bool enable; int64_t due; } sq[64];
     unsigned sq_head, sq_tail;
@@ -2262,8 +2263,17 @@ static uint32_t qntb_mw_target(QntbPeer *p, uint32_t tag, uint32_t i,
         return QNTB_DMA_ERR_MW;
     }
     if (!qntb_slot_live(s, p, i)) {
-        /* the sender's window i does not reach us: not for us to take */
-        s->dev_status |= QNTB_DEV_BAD_ACCESS;
+        /*
+         * The sender's window i does not reach us: not for us to take.
+         * Its device never sends this, so the fault is on that side, not
+         * our guest's: logged once per connection, no BAD_ACCESS here.
+         */
+        if (!p->bad_slot_logged) {
+            p->bad_slot_logged = true;
+            qntb_log(s, QNTB_LOG_WARN, "qntb: port %u: peer port %u used its "
+                     "window %u, which does not reach us; refused", s->port,
+                     p->port, i);
+        }
         return QNTB_DMA_ERR_MW;
     }
     mw = qntb_slot(s, p, i);
@@ -2528,6 +2538,7 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
     qntb_conn_put(old);                 /* the peer's reference */
     qatomic_set(&c->bound, true);
     p->refuse_logged = false;
+    p->bad_slot_logged = false;
     qntb_log(s, QNTB_LOG_INFO, "qntb: port %u: port %u connected%s", s->port,
              p->port, old ? ", replacing its old connection" : "");
     qntb_peer_bind(p, c);
@@ -3873,17 +3884,21 @@ static void qntb_xlat_ctrl(QntbState *s, QntbPeer *p, unsigned w, uint32_t val)
 /*
  * Under lock: PEER_DB_SET. Fabric mode rings every peer whose link is up
  * (Linux peer_db_set names no peer; clients split the bits among the
- * ports). A peer that is down gets nothing, now or later, and that is not
- * a dropped operation: no PEER_DROP.
+ * ports). A peer that is down gets nothing, now or later, and while our
+ * own link is enabled that is not a dropped operation: no PEER_DROP. With
+ * our link disabled the write reaches nobody, so it is dropped for every
+ * peer (SPEC §7.4: UP = 0 on the sender's side).
  */
 static void qntb_peer_db(QntbState *s, uint64_t bits)
 {
+    bool enabled = s->link_ctrl & QNTB_LINK_ENABLE;
+
     for (unsigned i = 0; i < s->n_peers; i++) {
         QntbPeer *p = &s->peers[i];
         QntbDbSet d = { .accept = p->peer_accept, .bits = bits };
 
         if (!p->up) {
-            if (!s->fabric) {
+            if (!s->fabric || !enabled) {
                 qntb_peer_dropped(p);
             }
             continue;
@@ -3951,7 +3966,12 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
 
         p = qntb_spad_peer(s);
         if (!p) {
-            return;                 /* PEER_SEL selects no peer: dropped */
+            /*
+             * PEER_SEL selects no peer. Unreachable: reset sets it to 0
+             * and a write of an invalid index is ignored. Dropped, with
+             * no PEER_DROP, as there is no peer to name in PEER_DROP_MASK.
+             */
+            return;
         }
         w.accept = p->peer_accept;
         if (!p->up) {
@@ -4394,6 +4414,12 @@ static void qntb_reset(DeviceState *dev)
         }
     }
     qemu_mutex_unlock(&s->lock);
+    /*
+     * Order: the inbound translations were cleared first (reset_bar0), so
+     * a write that still traps here is refused; update_link sent REVOKE
+     * for every grant; the SYNC returns once each peer has unmapped. The
+     * reset is complete only after it (SPEC §8), with s->lock released.
+     */
     if (granted) {
         qntb_sync(s);       /* SPEC §8: the peer's mappings are gone too */
     }
