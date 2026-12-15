@@ -11,6 +11,8 @@
 #                   <dir>/a.sock and <dir>/b.sock both mean the link socket
 #                   <dir>/link.sock; end a listens, end b connects.
 #                   QNTB_OPTS adds device properties (e.g. msi-fwd=off).
+#                   QNTB_OPTS_<VM> and QNTB_OPTS_END<k>: for one VM's
+#                   ends, for its k-th end (see below).
 #                   FAST_MW=off uses the message path for windows (default
 #                   here: on; the device's own default is off).
 #                   FABRIC=<dir>:<port>:<ports> adds one device in fabric
@@ -65,12 +67,17 @@ fi
 # NTB ends: SOCK, plus SOCK2 and SOCKS (space-separated) from the environment,
 # in this order (the guest sees them at consecutive PCI slots)
 # shellcheck disable=SC2086
+end=0
 for s in "$SOCK" "${SOCK2:-}" ${SOCKS:-}; do
     [ -n "$s" ] || continue
+    end=$((end + 1))
     if [ "$NTB_IMPL" = qemu ]; then
         case "$(basename "$s")" in a.sock) srv=on ;; *) srv=off ;; esac
-        # QNTB_OPTS_A / QNTB_OPTS_B: device properties for one end only
+        # QNTB_OPTS_A / QNTB_OPTS_B: device properties for one VM's ends;
+        # QNTB_OPTS_END<k>: for this VM's k-th end only (k from 1)
         per="QNTB_OPTS_${NAME^^}"; per="${!per:-}"
+        one="QNTB_OPTS_END$end"; one="${!one:-}"
+        per="$per${per:+${one:+,}}$one"
         ARGS+=(-device "qntb,socket=$(dirname "$s")/link.sock,server=$srv,fast-mw=${FAST_MW:-on}${QNTB_OPTS:+,$QNTB_OPTS}${per:+,$per}")
     else
         ARGS+=(-device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"path\":\"$s\",\"type\":\"unix\"}}")

@@ -32,6 +32,7 @@ one (`scripts/run-vm.sh` sets `fast-mw=on`); run the suite once more with
 | `p5-dmaengine-client` | `tests/kmod/qntb_dmaclient.ko`: the driver's dmaengine error paths |
 | `p5-reconnect` | B's QEMU is killed and started again: the link goes down and up, spads work |
 | `p7-peer-stall` | B's QEMU is stopped with `SIGSTOP`: A notices within seconds, and the link returns after `SIGCONT` (QEMU device only) |
+| `p7-link-holdoff` | `p5-selftest` with the second end's `link-dwell-ms` at 110: the link hold-off is shared, so neither end comes up first and loses an `ntb_perf` or `ntb_msi_test` command (QEMU device only) |
 
 `scripts/run-migration.sh` checks that live migration is refused. It passes
 with the QEMU device. With `ntbd` it fails by design: QEMU 11.1.3 does not

@@ -165,7 +165,8 @@ See [The QEMU device](qemu-device.md) for all properties.
 
 `run-vm.sh` takes these environment variables: `NTB_IMPL` (`qemu` or `ntbd`),
 `QNTB_OPTS` (extra device properties, e.g. `msi-fwd=off`), `QNTB_OPTS_A` and
-`QNTB_OPTS_B` (properties for one end only), `KERNEL`,
+`QNTB_OPTS_B` (properties for one VM's ends), `QNTB_OPTS_END<k>` (for the
+k-th end of a VM, from 1), `KERNEL`,
 `INITRD` (another kernel or initramfs, e.g. a KASAN build), `KAPPEND` (extra
 kernel command line), `MEM`, `SMP` (vCPUs per guest, default 2), and
 `NO_SHARE=1` (no 9p share; 9p blocks migration). `mkinitramfs.sh` takes

@@ -89,7 +89,7 @@ benchmark ([performance](docs/performance.md)).
 | QEMU device (`qemu/hw/misc/qntb.c`) | Works; passes the full test suite. Not part of upstream QEMU. |
 | vfio-user prototype (`ntbd/`) | Works with stock QEMU 11.1; no MSI forwarding. |
 | Linux driver (`driver/`) | All required NTB ops, spads, doorbell vectors, a dmaengine provider. |
-| Tests | 14 tests with the QEMU device (13 with `ntbd`), including the Linux selftest, fault injection and isolation checks. |
+| Tests | 15 tests with the QEMU device (13 with `ntbd`), including the Linux selftest, fault injection and isolation checks. |
 | Meshes | `run-mesh.sh` starts 2 to 6 VMs with a link between every two (one NTB device per peer, as with an NTB switch); ntb-lab runs pushseg and gridlane on three. |
 | Releases | Each release is built from source and tested between two VMs on GitHub Actions; the bundle and the image come from that build. |
 

@@ -35,6 +35,7 @@ CASES=(
     "p5-dmaengine-client|single|tests/p5-dmaengine-client.sh|"
     "p5-reconnect|reconnect|tests/p5-reconnect.sh|"
     "p7-peer-stall|stall|tests/p7-peer-stall.sh|"
+    "p7-link-holdoff|single|tests/p5-selftest.sh|QNTB_OPTS_END2=link-dwell-ms=110"
 )
 
 fails=0
