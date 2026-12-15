@@ -5,7 +5,8 @@
 # Usage: scripts/run-fabric.sh <N> <test>        (N = 2..8)
 #
 # out/share/fabric.txt holds the VM names in port order, on one line.
-# TEST_ARGS: one line for the test, in out/share/test-args.
+# TEST_ARGS: one line for the test, in out/share/test-args. out/share/fast-mw
+# says whether the devices run with fast-mw (on or off).
 # FAST_MW, QNTB_OPTS and QNTB_OPTS_<VM> work as in run-vm.sh.
 # Control network: all VMs share a virtio-net L2 network (MAC
 # 52:54:00:42:00:0<port+1>) for traffic that should stay off the NTB device;
@@ -39,7 +40,9 @@
 # peer that has stopped answering.
 # Logs: out/logs/vm-<x>.log (earlier boots: vm-<x>-boot<n>.log), results:
 # out/share/result-<x>.txt. A QEMU log with an assertion failure or a
-# sanitizer error fails the run.
+# sanitizer error fails the run. A guest may write out/share/expect-log.txt,
+# lines of "<vm> <extended regex>": the run fails unless a log of that VM
+# matches each regex.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,13 +51,17 @@ case "$N" in [2-8]) ;; *) echo "N must be 2..8" >&2; exit 2 ;; esac
 NTB_IMPL=qemu
 . "$ROOT/scripts/lib-harness.sh"
 
-# The test modules are copied as they are: refuse a stale one
-m="$ROOT/tests/kmod/ntb_linkrec"
-[ "$m.c" -nt "$m.ko" ] && { echo "$m.ko is missing or older than its source: make -C tests/kmod" >&2; exit 2; }
+# The test modules are copied as they are: refuse a stale one the test uses
+for m in "$ROOT"/tests/kmod/*.c; do
+    m=${m%.c}
+    grep -q "$(basename "$m")" "$TEST" 2>/dev/null || continue
+    [ "$m.c" -nt "$m.ko" ] && { echo "$m.ko is missing or older than its source: make -C tests/kmod" >&2; exit 2; }
+done
 VMS=(a b c d e f g h); VMS=("${VMS[@]:0:$N}")
 prepare_share
 echo "${VMS[*]}" > "$SHARE/fabric.txt"
 printf '%s\n' "${TEST_ARGS:-}" > "$SHARE/test-args"
+printf '%s\n' "${FAST_MW:-on}" > "$SHARE/fast-mw"
 FDIR="$RUN/fabric"
 mkdir -p "$FDIR"
 KILL_DELAYS="${KILL_DELAYS:-0 0 0.001 0.002 0.005 0.01 0.02 0.05 0.1 0.2 0.3 0.5}"
@@ -158,21 +165,33 @@ while [ $ndone -lt "$N" ]; do
         fi
         if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
             rm -f "$SHARE/sync/$x.replace"
-            [ "${port[$x]}" = 0 ] &&
+            if [ "${port[$x]}" = 0 ]; then
                 harness_fail "replace: VM $x is port 0, no lower port can replace its connection"
+                continue
+            fi
             old=$(pgrep -P "${pid[$x]}")
             if [ -z "$old" ]; then
                 harness_fail "replace: VM $x has no QEMU"
                 continue
             fi
-            stopped[$x]=$old
-            stopped_pid[$x]=${pid[$x]}
-            wdir="$RUN/fabric-wait-$x" alt="$RUN/fabric-$x"
+            # a directory and link per boot: the running QEMU of an earlier
+            # replace still holds its lock through the previous link
+            ob=${boot[$x]} opid=${pid[$x]}
+            wdir="$RUN/fabric-wait-$x-$((ob + 1))" alt="$RUN/fabric-$x-$((ob + 1))"
             mkdir -p "$wdir"; ln -sfn "$wdir" "$alt"
-            mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot${boot[$x]}.log"
+            mv "$LOGS/vm-$x.log" "$LOGS/vm-$x-boot$ob.log"
             start_vm "$x" "$alt"
-            wait_sock "$x" "$wdir" ||
+            if ! wait_sock "$x" "$wdir"; then
+                # the new QEMU goes; the old one keeps running as it was
                 harness_fail "replace: the new device of VM $x did not listen within 60 s"
+                kill_vm "$x"
+                mv "$LOGS/vm-$x-boot$ob.log" "$LOGS/vm-$x.log"
+                boot[$x]=$ob pid[$x]=$opid
+                echo "$ob" > "$SHARE/sync/$x.boot"
+                continue
+            fi
+            stopped[$x]=$old
+            stopped_pid[$x]=$opid
             kill -STOP "$old"
             rm -f "$FDIR/port${port[$x]}.sock" "$FDIR/port${port[$x]}.lock"
             mv "$wdir/port${port[$x]}.sock" "$FDIR/"
@@ -221,6 +240,8 @@ done
 for x in "${VMS[@]}"; do
     if [ -n "${killed[$x]:-}" ]; then
         harness_fail "VM $x was killed and never restarted"
+    elif [ -n "${paused[$x]:-}" ]; then
+        wait "${pid[$x]}"     # failed above; its exit code says no more
     elif [ -z "${finished[$x]:-}" ]; then
         wait "${pid[$x]}"; check_vm_rc "$x" $?
     fi
@@ -240,6 +261,14 @@ for f in "$LOGS"/vm-*.log; do
         grep -E "$QPAT" "$f" | head -n 5
     fi
 done
+
+if [ -f "$SHARE/expect-log.txt" ]; then
+    while read -r x re; do
+        [ -n "$x" ] || continue
+        grep -qsE "$re" "$LOGS/vm-$x".log "$LOGS/vm-$x"-boot*.log ||
+            harness_fail "VM $x: no QEMU log line matches '$re'"
+    done < "$SHARE/expect-log.txt"
+fi
 
 for x in "${VMS[@]}"; do
     check_result "$x"
