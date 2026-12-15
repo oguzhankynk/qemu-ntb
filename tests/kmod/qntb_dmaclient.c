@@ -9,6 +9,10 @@
  *   step=fail  (peer window closed) three descriptors queued together:
  *              first -> WRITE_FAILED, the rest -> ABORTED; then a new copy
  *              must succeed (channel restarted)
+ *   step=read  copy 4 KiB from the peer through the window, compare it
+ *              with the pattern
+ * bar and off select the window (fabric: BAR2 or BAR4 at the offset of
+ * the outbound window); pattern is the byte written and expected.
  * Results: "qntb_dmaclient: PASS|FAIL ..." and a SUMMARY line. The test
  * runs in module init; rmmod after each step. (A failing init is not used:
  * insmod tools retry a failed load through a second syscall.)
@@ -24,10 +28,19 @@ module_param(dev, charp, 0444);
 MODULE_PARM_DESC(dev, "PCI name of the qntb end that issues DMA");
 static char *step = "good";
 module_param(step, charp, 0444);
-MODULE_PARM_DESC(step, "good or fail");
+MODULE_PARM_DESC(step, "good, fail or read");
+static int bar = 2;
+module_param(bar, int, 0444);
+MODULE_PARM_DESC(bar, "MW BAR (2 or 4)");
+static ulong off;
+module_param(off, ulong, 0444);
+MODULE_PARM_DESC(off, "offset in the MW BAR");
+static int pattern = 0xa5;
+module_param(pattern, int, 0444);
+MODULE_PARM_DESC(pattern, "byte to write and expect");
 
 #define LEN	SZ_4K
-#define PATTERN	0xa5
+#define PATTERN	((u8)pattern)
 
 static int passes, fails;
 
@@ -93,7 +106,7 @@ static int __init qdc_init(void)
 	struct device *d;
 	struct pci_dev *pdev;
 	dma_cap_mask_t mask;
-	dma_addr_t src_dma, dst_dma, mw_dma;
+	dma_addr_t src_dma, dst_dma, mw_dma = DMA_MAPPING_ERROR;
 	u8 *src, *dst;
 	struct xfer x[4];
 	int i;
@@ -110,7 +123,12 @@ static int __init qdc_init(void)
 	pdev = to_pci_dev(d);
 	src = dma_alloc_coherent(d, LEN, &src_dma, GFP_KERNEL);
 	dst = dma_alloc_coherent(d, LEN, &dst_dma, GFP_KERNEL);
-	mw_dma = dma_map_resource(d, pci_resource_start(pdev, 2), LEN, DMA_BIDIRECTIONAL, 0);
+	if ((bar != 2 && bar != 4) || off + LEN > pci_resource_len(pdev, bar)) {
+		CHECK(0, "setup", "bad bar %d off %#lx", bar, off);
+		goto out;
+	}
+	mw_dma = dma_map_resource(d, pci_resource_start(pdev, bar) + off, LEN,
+				  DMA_BIDIRECTIONAL, 0);
 	if (!src || !dst || dma_mapping_error(d, mw_dma)) {
 		CHECK(0, "setup", "allocation or mapping failed");
 		goto out;
@@ -124,6 +142,15 @@ static int __init qdc_init(void)
 		CHECK(wait_x(&x[0]) && x[0].result == DMA_TRANS_NOERROR,
 		      "local->peer copy NOERROR", "called %d result %s", x[0].called,
 		      res_name(x[0].result));
+	} else if (!strcmp(step, "read")) {
+		/* Peer window open and filled with the pattern: read it back. */
+		memset(dst, 0, LEN);
+		submit(chan, dst_dma, mw_dma, &x[0]);
+		dma_async_issue_pending(chan);
+		CHECK(wait_x(&x[0]) && x[0].result == DMA_TRANS_NOERROR &&
+		      !memchr_inv(dst, PATTERN, LEN),
+		      "peer->local copy", "called %d result %s byte0 %#x",
+		      x[0].called, res_name(x[0].result), dst[0]);
 	} else {
 		/* Peer window closed: first fails, the queued ones are aborted. */
 		submit(chan, mw_dma, src_dma, &x[0]);
