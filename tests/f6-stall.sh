@@ -9,10 +9,11 @@
 # also waits for the stopped peer until its connection times out): a few
 # operations wait up to about the keepalive timeout (2 s), once, then the
 # stopped peer's link bit goes down and the traffic among the others runs
-# at full speed again. After SIGCONT the stopped VM comes back: every link
+# again at 70 % or more of its earlier rate, with no operation that starts
+# after the down (plus 200 ms) taking more than 200 ms, finished or not. After SIGCONT the stopped VM comes back: every link
 # is up again and its scratchpads work both ways.
 # Each traffic VM logs every operation slower than 50 ms and the worst one,
-# with times relative to the moment the stop was asked for.
+# with times relative to the moment the stop was asked for. Needs N >= 3.
 ME="$1"
 SHARE=/mnt/share
 SYNC=$SHARE/sync
@@ -36,6 +37,7 @@ NP=$((N - 1))
 port_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 + 1)); fi; }
 FIRST=$(echo $ALL | cut -d' ' -f1)
 log "fabric: $ME port $P of $N, stopped VM $LAST (port $NP)"
+[ $N -ge 3 ] || { fail "needs N >= 3 (traffic between two VMs that keep running)"; log "RESULT: $FAILS failures"; exit 0; }
 
 modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko && modprobe ntb_tool || fail "modules"
 D=$(ls -d /sys/kernel/debug/ntb_tool/* | head -n 1)
@@ -76,14 +78,17 @@ fi
 VI=$((NP - 1))                       # the stopped VM's pidx (highest port)
 cat > /tmp/traffic.sh <<EOF
 #!/bin/bash
-# one line per operation slower than 50 ms: "<end ms> <ms> <op>"
+# one line per operation slower than 50 ms: "<start ms> <ms> <op>";
+# /tmp/cur: "<start ms> <op>" of the operation in progress
 D=$D; P=$P; VI=$VI; NP=$NP
 ms() { echo \$(( \${EPOCHREALTIME/./} / 1000 )); }
 op() {
     local t0=\$(ms) t1
+    echo "\$t0 \$2" > /tmp/cur
     eval "\$1"
     t1=\$(ms)
-    [ \$((t1 - t0)) -gt 50 ] && echo "\$t1 \$((t1 - t0)) \$2" >> /tmp/slow
+    echo "0 idle" > /tmp/cur
+    [ \$((t1 - t0)) -gt 50 ] && echo "\$t0 \$((t1 - t0)) \$2" >> /tmp/slow
     n=\$((n + 1))
 }
 n=0; : > /tmp/slow
@@ -124,13 +129,21 @@ i=0; while [ $i -lt $VI ]; do
 done
 o1=$(ops); sleep 5; o2=$(ops)
 t_after=$(now_ms)
-[ $((o2 - o1)) -gt $(((o0 * 5 / 3) / 4)) ] && pass "traffic after the down: $((o2 - o1)) ops in 5 s (before the stop: $o0 in 3 s)" ||
+# an operation that began after the down and is still running
+stuck() {
+    read -r t0 what < /tmp/cur
+    [ "$t0" -gt $((t_down + 200)) ] && [ $(($(now_ms) - t0)) -gt 200 ] &&
+        fail "$what running for $(($(now_ms) - t0)) ms at $1, started $((t0 - t_down)) ms after the down"
+}
+stuck "the end of the window"
+[ $((o2 - o1)) -ge $((o0 * 5 * 7 / 30)) ] && pass "traffic after the down: $((o2 - o1)) ops in 5 s (before the stop: $o0 in 3 s)" ||
     fail "traffic after the down: $((o2 - o1)) ops in 5 s (before the stop: $o0 in 3 s)"
 touch $SYNC/$ME.measured
 if [ "$ME" = "$FIRST" ]; then
     for v in $ALL; do [ "$v" = "$LAST" ] || wait_file $SYNC/$v.measured 60; done
     touch $SYNC/$LAST.cont
 fi
+stuck "the SIGCONT request"
 wait_file $SYNC/$LAST.resumed 60 || fail "$LAST not continued"
 t_cont=$(now_ms)
 timeout 60 sh -c "echo Y > $D/peer$VI/link_event" && pass "stopped peer back after $(($(now_ms) - t_cont)) ms" ||
@@ -138,21 +151,22 @@ timeout 60 sh -c "echo Y > $D/peer$VI/link_event" && pass "stopped peer back aft
 sleep 1
 touch /tmp/traffic.stop; wait $TP
 
-# worst operation from the request until SIGCONT, and after the down
+# worst operation that began from the window until SIGCONT, and after the
+# down (by start time: one still running at the end counts too)
 worst=0; worst_at=0; worst_op=none; slow=0; late=0
 while read -r t dt what; do
     [ $t -lt $t_win ] && continue
     [ $t -gt $t_cont ] && continue
     [ $dt -gt $worst ] && { worst=$dt; worst_at=$((t - t_req)); worst_op=$what; }
     [ $dt -gt 500 ] && slow=$((slow + 1))
-    [ $((t - dt)) -gt $((t_down + 200)) ] && [ $t -lt $t_after ] && [ $dt -gt 200 ] && late=$((late + 1))
+    [ $t -gt $((t_down + 200)) ] && [ $t -lt $t_after ] && [ $dt -gt 200 ] && late=$((late + 1))
 done < /tmp/slow
-log "slow operations (>50 ms) until SIGCONT, <ended ms after the request>:<ms>:<op>: $(awk -v w=$t_win -v s=$t_req -v c=$t_cont '$1 >= w && $1 <= c { printf "%d:%d:%s ", $1 - s, $2, $3 }' /tmp/slow)"
-log "worst operation: $worst ms ($worst_op, ended $worst_at ms after the request), link down seen $((t_down - t_req)) ms after the request, $(ops) operations"
+log "slow operations (>50 ms) begun until SIGCONT, <began ms after the request>:<ms>:<op>: $(awk -v w=$t_win -v s=$t_req -v c=$t_cont '$1 >= w && $1 <= c { printf "%d:%d:%s ", $1 - s, $2, $3 }' /tmp/slow)"
+log "worst operation: $worst ms ($worst_op, began $worst_at ms after the request), link down seen $((t_down - t_req)) ms after the request, $(ops) operations"
 [ $worst -le 3500 ] && pass "worst operation $worst ms, bounded by the keepalive timeout" ||
     fail "worst operation $worst ms"
 [ $slow -le 2 ] && pass "$slow operations over 500 ms" || fail "$slow operations over 500 ms"
-[ $late = 0 ] && pass "no operation over 200 ms once the link was down" ||
+[ $late = 0 ] && pass "no operation begun after the down took over 200 ms" ||
     fail "$late operations over 200 ms after the link was down"
 barrier back
 barrier spads
