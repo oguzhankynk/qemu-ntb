@@ -98,4 +98,10 @@ if [ -n "${MESH_NET:-}" ]; then
            -device "virtio-net-pci,netdev=mesh,mac=${MESH_MAC:-52:54:00:42:00:01}")
 fi
 
+# the NTB devices as configured, for the log (tests check their options)
+for ((i = 0; i + 1 < ${#ARGS[@]}; i++)); do
+    [ "${ARGS[$i]}" = -device ] && case "${ARGS[$((i + 1))]}" in
+        qntb,*|*vfio-user-pci*) echo "run-vm.sh: -device ${ARGS[$((i + 1))]}" >&2 ;;
+    esac
+done
 exec "$QEMU" "${ARGS[@]}" "$@"

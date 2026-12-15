@@ -17,7 +17,7 @@ make -s -C "$ROOT/upstream/ntb_tool-remove-uaf" > /dev/null || exit 1
 gcc -O2 -static -Wall -Wextra -o "$ROOT/tests/tools/tcpblast" "$ROOT/tests/tools/tcpblast.c" || exit 1
 "$ROOT/scripts/mkinitramfs.sh" > /dev/null || exit 1
 
-# name | runner | test | environment
+# name | runner | test | environment [| a regex the VM logs must match]
 #   pair:   two VMs (scripts/run-pair.sh)
 #   single: both ends in one VM, loopback (scripts/run-single.sh)
 CASES=(
@@ -35,13 +35,13 @@ CASES=(
     "p5-dmaengine-client|single|tests/p5-dmaengine-client.sh|"
     "p5-reconnect|reconnect|tests/p5-reconnect.sh|"
     "p7-peer-stall|stall|tests/p7-peer-stall.sh|"
-    "p7-link-holdoff|single|tests/p5-selftest.sh|QNTB_OPTS_END2=link-dwell-ms=110"
+    "p7-link-holdoff|single|tests/p5-selftest.sh|TIMEOUT=600 QNTB_OPTS_END2=link-dwell-ms=110|-device qntb,.*link-dwell-ms=110"
 )
 
 fails=0
 printf '%-20s %-6s %s\n' TEST RESULT DETAILS
 for c in "${CASES[@]}"; do
-    IFS='|' read -r name runner test envs <<< "$c"
+    IFS='|' read -r name runner test envs logpat <<< "$c"
     [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]] && continue
     # p7-* tests need the QEMU-internal device
     if [[ "$name" == p7-* ]] && [ "${NTB_IMPL:-ntbd}" != qemu ]; then
@@ -55,6 +55,11 @@ for c in "${CASES[@]}"; do
     rm -rf "$OUT/$name"; mkdir -p "$OUT/$name"
     cp "$ROOT"/out/logs/*.log "$ROOT"/out/share/*.txt "$ROOT"/out/share/*.out "$OUT/$name/" 2>/dev/null
     detail=$(grep -hoE "mibps=[0-9.]+|[0-9]+ MBytes/s" "$OUT/$name.log" | tr '\n' ' ')
+    # the case's setup really took effect (run-vm.sh logs the devices)
+    if [ -n "$logpat" ] && ! grep -qE -- "$logpat" "$OUT/$name"/vm-*.log; then
+        echo "=== FAILURE: no VM log line matches '$logpat'" >> "$OUT/$name.log"
+        rc=1
+    fi
     if [ $rc -eq 0 ]; then
         printf '%-20s %-6s %ss %s\n' "$name" OK $(( $(date +%s) - start )) "$detail"
     else
