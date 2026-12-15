@@ -123,6 +123,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 #define QNTB_DMA_FAST_CHUNK (1 * MiB)       /* DMA chunk through a mapping */
 #define QNTB_MAX_RX_FDS     4
 #define QNTB_MAX_PORTS      8               /* fabric: ports per fabric */
+#define QNTB_MAX_PEERS      (QNTB_MAX_PORTS - 1)
+/* outbound windows; fabric: K = 2 (N - 1), a low and a high one per peer */
+#define QNTB_MAX_OUT        (2 * QNTB_MAX_PEERS)
+/* inbound translation slots: K per peer */
+#define QNTB_MAX_SLOTS      (QNTB_MAX_PEERS * QNTB_MAX_OUT)
 #define QNTB_UNBOUND_MS     5000            /* fabric: wait for HELLO v3 */
 #define QNTB_REFUSED_MS     1000            /* fabric: back off after refusal */
 
@@ -320,17 +325,24 @@ typedef struct {
     uint32_t gen;           /* bumped on stop, reset, error: abandon it */
 } QntbDmaChan;
 
+/*
+ * An MW BAR. Two-node mode: BAR2 is window 0 and BAR4 window 1. Fabric
+ * mode: BAR2 holds the low windows, BAR4 the high ones (section "windows").
+ */
 typedef struct QntbMwBar {
     QntbState *s;
-    unsigned idx;
+    unsigned idx;               /* 0: BAR2, 1: BAR4 */
     MemoryRegion mr;
 } QntbMwBar;
 
 /*
- * Sender side of the fast path for one MW. va is a fixed address range of
- * mw_size bytes; it holds the peer's RAM while mapped, otherwise a private
- * copy of an all-ones file. ram/alias put it over the MW BAR; the alias is
- * enabled ("live") only from the main loop (qntb_fast_bh).
+ * Sender side of the fast path for one outbound window. va is a fixed
+ * address range of the window's size; it holds the peer's RAM while mapped,
+ * otherwise a private copy of an all-ones file. ram/alias put it over the
+ * window in its MW BAR; the alias is enabled ("live") only from the main
+ * loop (qntb_fast_bh). The range and the regions belong to the window and
+ * live as long as the device; the grant belongs to the connection it came
+ * on and ends with it.
  */
 typedef struct QntbFastMw {
     uint8_t *va;
@@ -338,6 +350,7 @@ typedef struct QntbFastMw {
     MemoryRegion alias;
     /* under s->lock */
     bool granted;           /* the peer granted fd/off/size */
+    uint32_t conn;          /* on this connection (number) */
     int fd;
     uint64_t off, size;
     /* under fast_lock */
@@ -428,14 +441,15 @@ struct QntbPeer {
     QEMUTimer *state_lag_timer;
 
     /*
-     * Fast MW path (see the top of the file). The grants and mappings are
-     * per connection (dropped when it ends) but are kept here, next to the
-     * BAR regions they map over, and reset where they always were.
+     * Fast MW path (see the top of the file). grant_out: the windows of
+     * this peer's session that we granted (target side, index = the
+     * peer's outbound window = our slot window), reset when the session
+     * ends. The sender side lives in QntbState.fast[], per outbound window.
      */
-    bool grant_out[QNTB_MAX_MWS];   /* target side, under lock */
-    QntbFastMw fast[QNTB_MAX_MWS];  /* sender side */
-    bool fast_dead;             /* connection being dropped (fast_lock) */
-    bool fast_hold;             /* rx thread blocked: it can't see REVOKE */
+    bool grant_out[QNTB_MAX_OUT];   /* under lock */
+    /* under fast_lock */
+    bool fast_dead;             /* the current connection is being dropped */
+    unsigned fast_hold;         /* its rx thread is blocked: can't see REVOKE */
 
     /*
      * The connection to send on, NULL if none; it holds a reference.
@@ -448,8 +462,6 @@ struct QntbPeer {
     QntbConn *conn;
     uint32_t conn_num;
 };
-
-#define QNTB_MAX_PEERS (QNTB_MAX_PORTS - 1)
 
 /* Fabric: a thread that reads one accepted connection. */
 typedef struct QntbAccepted {
@@ -485,7 +497,7 @@ struct QntbState {
     uint32_t dma_channels;
     bool msi_fwd;
     bool fast_mw;
-    bool peer_posted;           /* a posted message to the peer went out */
+    uint32_t posted_mask;       /* pidx bits: a posted message went out */
 
     bool fabric;                /* fabric mode: fabric= is set */
     char *fab_sock;             /* fabric: <dir>/port<p>.sock */
@@ -494,6 +506,11 @@ struct QntbState {
     MemoryRegion bar0;
     MemoryRegion bar1;
     QntbMwBar mwbar[QNTB_MAX_MWS];
+    /*
+     * Windows. n_out outbound windows (two-node: mw_count; fabric: K), and
+     * per peer n_out inbound slots: slot (pidx, w) is mw[pidx * n_out + w].
+     */
+    unsigned n_out;
     unsigned nvec;
     Error *migration_blocker;
 
@@ -506,7 +523,7 @@ struct QntbState {
     uint64_t db_status;
     uint64_t db_mask;
     uint32_t spad[QNTB_MAX_SPADS];
-    QntbMw mw[QNTB_MAX_MWS];
+    QntbMw mw[QNTB_MAX_SLOTS];
     QntbDmaChan dma[QNTB_MAX_DMA_CHANS];
     uint32_t accept;            /* our acceptance number (SPEC §13.7) */
     /* fabric registers */
@@ -536,6 +553,7 @@ struct QntbState {
 
     /* fast MW path (see the top of the file) */
     bool fast_local;            /* we map what the peer grants */
+    QntbFastMw fast[QNTB_MAX_OUT];  /* per outbound window */
     int ff_fd;                  /* all-ones file behind unmapped windows */
     uint64_t ff_size;
     QEMUBH *fast_bh;
@@ -599,6 +617,73 @@ static uint32_t qntb_n_spare(QntbState *s)
 static uint32_t qntb_xlat_align(QntbState *s, unsigned i)
 {
     return i == s->mw_count - 1 ? 1 * MiB : 4 * KiB;
+}
+
+/*
+ * Windows. There are n_out outbound windows. Two-node mode: window o is MW
+ * o (BAR2, BAR4) and reaches the one peer, in its slot o. Fabric mode with
+ * N ports, K = 2 (N - 1) windows: a low window o < N - 1 reaches pidx o, a
+ * high window o >= N - 1 reaches pidx K - 1 - o. Low windows are mw0-size
+ * (XLAT_ALIGN 4 KiB) and sit in BAR2, high windows mw1-size (1 MiB) in
+ * BAR4, each at (o mod (N - 1)) * size. At the target, window o lands in
+ * slot (the sender's pidx there, o): the window index is the same at both
+ * ends, so MW_WR, MW_RD, GRANT and REVOKE carry o.
+ */
+static unsigned qntb_out_kind(QntbState *s, unsigned o)
+{
+    return s->fabric ? o >= s->n_peers : o;     /* mw_size[] and mwbar[] */
+}
+
+static uint64_t qntb_out_size(QntbState *s, unsigned o)
+{
+    return s->mw_size[qntb_out_kind(s, o)];
+}
+
+/* offset of window @o in its BAR */
+static uint64_t qntb_out_offset(QntbState *s, unsigned o)
+{
+    return s->fabric ? (o % s->n_peers) * qntb_out_size(s, o) : 0;
+}
+
+static unsigned qntb_out_pidx(QntbState *s, unsigned o)
+{
+    return !s->fabric ? 0 : o < s->n_peers ? o : s->n_out - 1 - o;
+}
+
+static QntbPeer *qntb_out_peer(QntbState *s, unsigned o)
+{
+    return &s->peers[qntb_out_pidx(s, o)];
+}
+
+/* XLAT_ALIGN of inbound slot window @w (the sender's window w) */
+static uint32_t qntb_slot_align(QntbState *s, unsigned w)
+{
+    if (s->fabric) {
+        return qntb_out_kind(s, w) ? 1 * MiB : 4 * KiB;
+    }
+    return qntb_xlat_align(s, w);
+}
+
+/*
+ * Is slot (@p, @w) live, i.e. does window w of peer @p reach us? Fabric
+ * mode: its target pidx at p must be our pidx at p. Other slots can be
+ * programmed but never receive anything.
+ */
+static bool qntb_slot_live(QntbState *s, QntbPeer *p, unsigned w)
+{
+    unsigned target, me;
+
+    if (!s->fabric) {
+        return true;
+    }
+    target = w < s->n_peers ? w : s->n_out - 1 - w;
+    me = s->port < p->port ? s->port : s->port - 1;
+    return target == me;
+}
+
+static QntbMw *qntb_slot(QntbState *s, QntbPeer *p, unsigned w)
+{
+    return &s->mw[p->idx * s->n_out + w];
 }
 
 static bool qntb_bme(QntbState *s)
@@ -847,7 +932,8 @@ static bool qntb_connected(QntbPeer *p)
     return qatomic_read(&p->conn) != NULL;
 }
 
-static void qntb_fast_force_off(QntbPeer *p, bool *flag);
+static void qntb_fast_kill(QntbPeer *p);
+static bool qntb_conn_current(QntbConn *c);
 
 /*
  * Drop connection @c, unless it has ended already: its rx thread sees EOF
@@ -862,7 +948,7 @@ static void qntb_conn_drop_locked(QntbConn *c)
         return;
     }
     if (c->peer && c->peer->conn == c) {
-        qntb_fast_force_off(c->peer, &c->peer->fast_dead);
+        qntb_fast_kill(c->peer);
     }
     shutdown(c->fd, SHUT_RDWR);
 }
@@ -1258,12 +1344,13 @@ static void qntb_fail_waiters(QntbState *s, uint32_t conn)
 
 /*
  * SPEC §4 barrier and drain, see the comment at the top. Two-node mode
- * does a SYNC round trip on every call. Fabric mode does one only on the
- * connections that carried a state-changing message since their last
- * answered SYNC: SPEC §4 promises the visibility of our own posted writes
- * and state changes, and a quiet connection has none in flight.
+ * does a SYNC round trip on every call. Fabric mode does one only with the
+ * peers in @mask (bit = pidx) whose connection carried a state-changing
+ * message since its last answered SYNC: SPEC §4 promises the visibility of
+ * our own posted writes and state changes, and a quiet connection has none
+ * in flight.
  */
-static void qntb_sync(QntbState *s)
+static void qntb_sync_mask(QntbState *s, uint32_t mask)
 {
     QntbConn *cs[QNTB_MAX_PEERS];
     uint64_t seq[QNTB_MAX_PEERS];
@@ -1284,7 +1371,7 @@ static void qntb_sync(QntbState *s)
     for (unsigned i = 0; i < s->n_peers; i++) {
         QntbConn *c = s->peers[i].conn;
 
-        if (c && !c->closed && c->tx_seq != c->sync_seq) {
+        if ((mask & (1u << i)) && c && !c->closed && c->tx_seq != c->sync_seq) {
             cs[n] = qntb_conn_ref(c);
             seq[n++] = c->tx_seq;
         }
@@ -1305,18 +1392,28 @@ static void qntb_sync(QntbState *s)
     }
 }
 
+static void qntb_sync(QntbState *s)
+{
+    qntb_sync_mask(s, ~0u);
+}
+
+/* The barrier with one peer only (two-node mode: the peer). */
+static void qntb_sync_peer(QntbPeer *p)
+{
+    qntb_sync_mask(p->s, 1u << p->idx);
+}
+
 /* ---- fast MW path ------------------------------------------------------- */
 
 /*
- * Target side, under lock: the fd and file offset behind inbound window @i,
+ * Target side, under lock: the fd and file offset behind inbound slot @mw,
  * if all of it is one piece of shared, writable guest RAM. Anything else
  * (MMIO, an MSI address, ROM, private RAM) stays on the message path.
  * BME = 0 disables the bus-master alias, so nothing is found then.
  */
-static bool qntb_fast_region(QntbState *s, unsigned i, int *fd, uint64_t *off)
+static bool qntb_fast_region(QntbState *s, QntbMw *mw, int *fd, uint64_t *off)
 {
     MemoryRegion *root = pci_get_address_space(PCI_DEVICE(s))->root;
-    QntbMw *mw = &s->mw[i];
     MemoryRegionSection sec = memory_region_find(root, mw->xlat_addr,
                                                  mw->xlat_size);
     RAMBlock *rb;
@@ -1341,38 +1438,41 @@ static bool qntb_fast_region(QntbState *s, unsigned i, int *fd, uint64_t *off)
 }
 
 /*
- * Target side, under lock: grant or revoke each window so that the peer
- * maps exactly the windows SPEC §6.4 lets it reach. Call after anything
- * that changes ENABLE, PEER_PRESENT, BME or an XLAT. Returns true if it
- * revoked a window: the revoke has taken effect after the next SYNC.
+ * Target side, under lock: grant or revoke each slot of peer @p so that
+ * the peer maps exactly the windows SPEC §6.4 lets it reach. Only live
+ * slots are granted (fabric: those that peer's window reaches us through).
+ * Call after anything that changes ENABLE, PEER_PRESENT, BME or an XLAT.
+ * Returns true if it revoked a window: the revoke has taken effect after
+ * the next SYNC with that peer.
  */
 static bool qntb_fast_offer(QntbPeer *p)
 {
     QntbState *s = p->s;
     bool revoked = false;
 
-    for (unsigned i = 0; i < s->mw_count; i++) {
+    for (unsigned w = 0; w < s->n_out; w++) {
+        QntbMw *mw = qntb_slot(s, p, w);
         bool want = s->fast_mw && p->peer_fast && p->present &&
                     (s->link_ctrl & QNTB_LINK_ENABLE) && qntb_bme(s) &&
-                    s->mw[i].enabled;
+                    mw->enabled && qntb_slot_live(s, p, w);
 
-        if (want && !p->grant_out[i]) {
-            QntbGrant g = { .mw = i, .size = s->mw[i].xlat_size };
+        if (want && !p->grant_out[w]) {
+            QntbGrant g = { .mw = w, .size = mw->xlat_size };
             uint64_t off;
             int fd;
 
-            if (qntb_fast_region(s, i, &fd, &off)) {
+            if (qntb_fast_region(s, mw, &fd, &off)) {
                 g.off = off;
                 if (qntb_send_fd(p, QNTB_MSG_GRANT, &g, sizeof(g), NULL, 0,
                                  fd)) {
-                    p->grant_out[i] = true;
+                    p->grant_out[w] = true;
                 }
             }
-        } else if (!want && p->grant_out[i]) {
-            QntbRevoke r = { .mw = i };
+        } else if (!want && p->grant_out[w]) {
+            QntbRevoke r = { .mw = w };
 
             qntb_send(p, QNTB_MSG_REVOKE, &r, sizeof(r), NULL, 0);
-            p->grant_out[i] = false;
+            p->grant_out[w] = false;
             revoked = true;
         }
     }
@@ -1416,20 +1516,22 @@ static void qntb_fast_unmap(QntbState *s, QntbFastMw *fm)
 }
 
 /*
- * Sender side, under lock: map or unmap window @i to match "granted, the
- * link is up, and the connection is healthy" (SPEC §6.4, §7.4).
+ * Sender side, under lock: map or unmap outbound window @o to match
+ * "granted on the peer's current connection, the link is up, and that
+ * connection is healthy" (SPEC §6.4, §7.4).
  */
-static void qntb_fast_apply(QntbPeer *p, unsigned i)
+static void qntb_fast_apply(QntbState *s, unsigned o)
 {
-    QntbState *s = p->s;
-    QntbFastMw *fm = &p->fast[i];
+    QntbPeer *p = qntb_out_peer(s, o);
+    QntbFastMw *fm = &s->fast[o];
     bool want;
 
     if (!fm->va) {
         return;
     }
     qemu_mutex_lock(&s->fast_lock);
-    want = fm->granted && p->up && !p->fast_dead && !p->fast_hold;
+    want = fm->granted && fm->conn == p->conn_num && p->up &&
+           !p->fast_dead && !p->fast_hold;
     if (!want) {
         qntb_fast_unmap(s, fm);
     } else if (!fm->mapped) {
@@ -1444,7 +1546,7 @@ static void qntb_fast_apply(QntbPeer *p, unsigned i)
         if (mmap(fm->va, fm->size, PROT_READ | PROT_WRITE,
                  MAP_SHARED | MAP_FIXED, fm->fd, fm->off) == MAP_FAILED) {
             qntb_log(s, QNTB_LOG_WARN, "qntb: cannot map the peer's window "
-                     "%u: %s; using the message path", i, strerror(errno));
+                     "%u: %s; using the message path", o, strerror(errno));
             qntb_fast_fill(s, fm->va, fm->size);
             fm->granted = false;
             close(fm->fd);
@@ -1458,19 +1560,35 @@ static void qntb_fast_apply(QntbPeer *p, unsigned i)
     qemu_mutex_unlock(&s->fast_lock);
 }
 
-static void qntb_fast_apply_all(QntbPeer *p)
+/* Under lock: every outbound window that reaches peer @p. */
+static void qntb_fast_apply_peer(QntbPeer *p)
 {
-    for (unsigned i = 0; i < p->s->mw_count; i++) {
-        qntb_fast_apply(p, i);
+    for (unsigned o = 0; o < p->s->n_out; o++) {
+        if (qntb_out_peer(p->s, o) == p) {
+            qntb_fast_apply(p->s, o);
+        }
+    }
+}
+
+/* Under fast_lock: unmap every window that reaches peer @p. */
+static void qntb_fast_unmap_peer(QntbPeer *p)
+{
+    QntbState *s = p->s;
+
+    for (unsigned o = 0; o < s->n_out; o++) {
+        if (qntb_out_peer(s, o) == p) {
+            qntb_fast_unmap(s, &s->fast[o]);
+        }
     }
 }
 
 /*
- * Any context, any locks held: unmap every window now. Used when this end
- * decides to drop the link (it may not get to read a REVOKE first), and
- * while the rx thread is blocked and could not read one.
+ * Any context, any locks held: unmap every window onto peer @p now. Used
+ * when this end drops the peer's current connection (it may not get to
+ * read a REVOKE first). Its windows stay off until a new connection is
+ * the current one.
  */
-static void qntb_fast_force_off(QntbPeer *p, bool *flag)
+static void qntb_fast_kill(QntbPeer *p)
 {
     QntbState *s = p->s;
 
@@ -1478,30 +1596,75 @@ static void qntb_fast_force_off(QntbPeer *p, bool *flag)
         return;
     }
     qemu_mutex_lock(&s->fast_lock);
-    *flag = true;
-    for (unsigned i = 0; i < s->mw_count; i++) {
-        qntb_fast_unmap(s, &p->fast[i]);
-    }
+    p->fast_dead = true;
+    qntb_fast_unmap_peer(p);
     qemu_mutex_unlock(&s->fast_lock);
 }
 
-/* Sender side, under lock: forget grant @i and unmap it. */
-static void qntb_fast_drop(QntbPeer *p, unsigned i)
+/*
+ * q_lock or no lock held: the rx thread of the peer's current connection
+ * stops reading for a while, so it could not see a REVOKE: unmap until
+ * qntb_fast_unhold().
+ */
+static void qntb_fast_hold(QntbPeer *p)
 {
-    QntbFastMw *fm = &p->fast[i];
+    QntbState *s = p->s;
+
+    qemu_mutex_lock(&s->fast_lock);
+    p->fast_hold++;
+    qntb_fast_unmap_peer(p);
+    qemu_mutex_unlock(&s->fast_lock);
+}
+
+static void qntb_fast_unhold(QntbPeer *p)
+{
+    QntbState *s = p->s;
+
+    qemu_mutex_lock(&s->lock);
+    qemu_mutex_lock(&s->fast_lock);
+    p->fast_hold--;
+    qemu_mutex_unlock(&s->fast_lock);
+    qntb_fast_apply_peer(p);
+    qemu_mutex_unlock(&s->lock);
+}
+
+/* Sender side, under lock: forget the grant of window @o and unmap it. */
+static void qntb_fast_drop(QntbState *s, unsigned o)
+{
+    QntbFastMw *fm = &s->fast[o];
 
     if (fm->granted) {
         fm->granted = false;
-        qntb_fast_apply(p, i);
+        qntb_fast_apply(s, o);
         close(fm->fd);
         fm->fd = -1;
     }
 }
 
+/*
+ * Under lock: forget the grants onto peer @p that came on connection
+ * @conn (0: any), or (@other) on any connection but @conn.
+ */
+static void qntb_fast_drop_peer(QntbPeer *p, uint32_t conn, bool other)
+{
+    QntbState *s = p->s;
+
+    for (unsigned o = 0; o < s->n_out; o++) {
+        QntbFastMw *fm = &s->fast[o];
+
+        if (qntb_out_peer(s, o) == p && fm->granted &&
+            (!conn || (fm->conn == conn) != other)) {
+            qntb_fast_drop(s, o);
+        }
+    }
+}
+
 static bool qntb_fast_any_live(QntbPeer *p)
 {
-    for (unsigned i = 0; i < p->s->mw_count; i++) {
-        if (qatomic_read(&p->fast[i].live)) {
+    QntbState *s = p->s;
+
+    for (unsigned o = 0; o < s->n_out; o++) {
+        if (qntb_out_peer(s, o) == p && qatomic_read(&s->fast[o].live)) {
             return true;
         }
     }
@@ -1510,17 +1673,16 @@ static bool qntb_fast_any_live(QntbPeer *p)
 
 /*
  * Main loop: show a mapped window to the guest, or hide an unmapped one.
- * Before a window goes live, a SYNC makes sure that the peer has applied
- * the trapped writes sent before, so that no older write lands after a
- * direct store (SPEC §13.1).
+ * Before a window goes live, a SYNC with its peer makes sure that the peer
+ * has applied the trapped writes sent before, so that no older write lands
+ * after a direct store (SPEC §13.1).
  */
 static void qntb_fast_bh(void *opaque)
 {
     QntbState *s = opaque;
-    QntbPeer *p = qntb_peer0(s);
 
-    for (unsigned i = 0; i < s->mw_count; i++) {
-        QntbFastMw *fm = &p->fast[i];
+    for (unsigned o = 0; o < s->n_out; o++) {
+        QntbFastMw *fm = &s->fast[o];
         bool mapped;
         uint32_t gen;
         uint64_t size;
@@ -1541,7 +1703,7 @@ static void qntb_fast_bh(void *opaque)
         if (!mapped || fm->live) {
             continue;
         }
-        qntb_sync(s);
+        qntb_sync_peer(qntb_out_peer(s, o));
         /* no unmap or new grant may slip in before the commit */
         qemu_mutex_lock(&s->fast_lock);
         if (fm->mapped && fm->gen == gen && fm->mapped_size == size) {
@@ -1560,7 +1722,10 @@ static void qntb_fast_bh(void *opaque)
 /*
  * rx thread: GRANT and REVOKE are handled here, in arrival order and ahead
  * of the apply queue. A REVOKE is therefore done before the reply to any
- * SYNC the target sends after it. False on a protocol error.
+ * SYNC the target sends after it. They count only on the peer's current
+ * connection, and only for a window of ours that reaches that peer (the
+ * index is our outbound window, the slot window at the target). False on
+ * a protocol error.
  */
 static bool qntb_on_fast_msg(QntbConn *c, const QntbMsg *m)
 {
@@ -1582,20 +1747,28 @@ static bool qntb_on_fast_msg(QntbConn *c, const QntbMsg *m)
         fd = c->rx_fds[0];
         memmove(c->rx_fds, c->rx_fds + 1, --c->n_rx_fds * sizeof(int));
         memcpy(&g, m->data, sizeof(g));
-        if (!s->fast_local || g.mw >= s->mw_count || !g.size ||
-            g.size > s->mw_size[g.mw] || g.size % qemu_real_host_page_size() ||
+        if (!s->fast_local || g.mw >= s->n_out ||
+            qntb_out_peer(s, g.mw) != p || !g.size ||
+            g.size > qntb_out_size(s, g.mw) ||
+            g.size % qemu_real_host_page_size() ||
             g.off % qemu_real_host_page_size() || fstat(fd, &st) < 0 ||
             g.off + g.size < g.off || g.off + g.size > (uint64_t)st.st_size) {
             close(fd);
             return true;        /* not usable: stay on the message path */
         }
         qemu_mutex_lock(&s->lock);
-        qntb_fast_drop(p, g.mw);
-        p->fast[g.mw].granted = true;
-        p->fast[g.mw].fd = fd;
-        p->fast[g.mw].off = g.off;
-        p->fast[g.mw].size = g.size;
-        qntb_fast_apply(p, g.mw);
+        if (!qntb_conn_current(c)) {
+            qemu_mutex_unlock(&s->lock);
+            close(fd);          /* a replaced connection: its session ended */
+            return true;
+        }
+        qntb_fast_drop(s, g.mw);
+        s->fast[g.mw].granted = true;
+        s->fast[g.mw].conn = c->num;
+        s->fast[g.mw].fd = fd;
+        s->fast[g.mw].off = g.off;
+        s->fast[g.mw].size = g.size;
+        qntb_fast_apply(s, g.mw);
         qemu_mutex_unlock(&s->lock);
         return true;
     }
@@ -1603,9 +1776,11 @@ static bool qntb_on_fast_msg(QntbConn *c, const QntbMsg *m)
         QntbRevoke r;
 
         memcpy(&r, m->data, sizeof(r));
-        if (r.mw < s->mw_count) {
+        if (r.mw < s->n_out && qntb_out_peer(s, r.mw) == p) {
             qemu_mutex_lock(&s->lock);
-            qntb_fast_drop(p, r.mw);
+            if (s->fast[r.mw].conn == c->num) {
+                qntb_fast_drop(s, r.mw);
+            }
             qemu_mutex_unlock(&s->lock);
         }
     }
@@ -1615,24 +1790,20 @@ static bool qntb_on_fast_msg(QntbConn *c, const QntbMsg *m)
 /* Sender side: set up the address ranges at realize. */
 static bool qntb_fast_init(QntbState *s, Error **errp)
 {
-    QntbPeer *pr = qntb_peer0(s);
     uint64_t max = 0;
     void *p;
 
-    for (unsigned k = 0; k < QNTB_MAX_PEERS; k++) {
-        for (unsigned i = 0; i < QNTB_MAX_MWS; i++) {
-            s->peers[k].fast[i].fd = -1;
-        }
+    for (unsigned o = 0; o < QNTB_MAX_OUT; o++) {
+        s->fast[o].fd = -1;
     }
     s->ff_fd = -1;
     qemu_mutex_init(&s->fast_lock);
-    /* fabric mode has no windows yet */
-    s->fast_local = s->fast_mw && kvm_enabled() && !s->fabric;
+    s->fast_local = s->fast_mw && kvm_enabled() && s->n_out;
     if (!s->fast_local) {
         return true;
     }
-    for (unsigned i = 0; i < s->mw_count; i++) {
-        max = MAX(max, s->mw_size[i]);
+    for (unsigned o = 0; o < s->n_out; o++) {
+        max = MAX(max, qntb_out_size(s, o));
     }
     /* unmapped windows read as all ones: a small file, mapped repeatedly */
     s->ff_size = MIN(max, 2 * MiB);
@@ -1648,29 +1819,33 @@ static bool qntb_fast_init(QntbState *s, Error **errp)
     memset(p, 0xff, s->ff_size);
     munmap(p, s->ff_size);
 
-    for (unsigned i = 0; i < s->mw_count; i++) {
-        QntbFastMw *fm = &pr->fast[i];
-        g_autofree char *name = g_strdup_printf("qntb-mw%u-peer", i);
+    for (unsigned o = 0; o < s->n_out; o++) {
+        QntbFastMw *fm = &s->fast[o];
+        uint64_t size = qntb_out_size(s, o);
+        g_autofree char *name = s->fabric ?
+            g_strdup_printf("qntb-out%u-peer", o) :
+            g_strdup_printf("qntb-mw%u-peer", o);
 
-        p = mmap(NULL, s->mw_size[i], PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
-                 -1, 0);
+        p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) {
             error_setg_errno(errp, errno, "qntb: mmap");
             return false;
         }
         fm->va = p;
-        qntb_fast_fill(s, fm->va, s->mw_size[i]);
+        qntb_fast_fill(s, fm->va, size);
         /*
          * A RAM device region: KVM maps it, but QEMU itself never hands its
          * pages out (address_space_map() bounces), so nothing in this QEMU
          * can keep using the peer's pages after a revoke.
          */
-        memory_region_init_ram_device_ptr(&fm->ram, OBJECT(s), name,
-                                          s->mw_size[i], fm->va);
+        memory_region_init_ram_device_ptr(&fm->ram, OBJECT(s), name, size,
+                                          fm->va);
         memory_region_init_alias(&fm->alias, OBJECT(s), name, &fm->ram, 0,
-                                 s->mw_size[i]);
+                                 size);
         memory_region_set_enabled(&fm->alias, false);
-        memory_region_add_subregion_overlap(&s->mwbar[i].mr, 0, &fm->alias, 1);
+        memory_region_add_subregion_overlap(&s->mwbar[qntb_out_kind(s, o)].mr,
+                                            qntb_out_offset(s, o),
+                                            &fm->alias, 1);
     }
     return true;
 }
@@ -1689,18 +1864,17 @@ static void qntb_va_free(QntbVaFree *f)
 
 static void qntb_fast_exit(QntbState *s)
 {
-    QntbPeer *p = qntb_peer0(s);
-
-    for (unsigned i = 0; i < s->mw_count; i++) {
-        QntbFastMw *fm = &p->fast[i];
+    for (unsigned o = 0; o < s->n_out; o++) {
+        QntbFastMw *fm = &s->fast[o];
 
         if (fm->va) {
             QntbVaFree *f = g_new(QntbVaFree, 1);
 
-            memory_region_del_subregion(&s->mwbar[i].mr, &fm->alias);
+            memory_region_del_subregion(&s->mwbar[qntb_out_kind(s, o)].mr,
+                                        &fm->alias);
             /* readers of the old memory map may still touch it */
             f->va = fm->va;
-            f->len = s->mw_size[i];
+            f->len = qntb_out_size(s, o);
             call_rcu(f, qntb_va_free, rcu);
             fm->va = NULL;
         }
@@ -1793,7 +1967,7 @@ static void qntb_update_link(QntbPeer *p)
         s->peer_link_chg |= 1u << p->idx;
         qntb_any_up_update(s);
     }
-    qntb_fast_apply_all(p);         /* SPEC §7.4: no direct stores while down */
+    qntb_fast_apply_peer(p);    /* SPEC §7.4: no direct stores while down */
     if (!want && s->drop_link_down) {
         return;
     }
@@ -1964,10 +2138,10 @@ static uint32_t qntb_mw_target(QntbPeer *p, uint32_t tag, uint32_t i,
         qntb_peer_dropped(p);
         return QNTB_DMA_ERR_LINK;
     }
-    if (i >= s->mw_count || n == 0) {
+    if (i >= s->n_out || n == 0) {
         return QNTB_DMA_ERR_MW;
     }
-    mw = &s->mw[i];
+    mw = qntb_slot(s, p, i);
     if (!mw->enabled || off >= mw->xlat_size || n > mw->xlat_size - off) {
         qntb_peer_dropped(p);
         return QNTB_DMA_ERR_MW;
@@ -2031,6 +2205,8 @@ static void qntb_peer_lost(QntbPeer *p)
     p->peer_fast = false;
     memset(p->grant_out, 0, sizeof(p->grant_out));  /* gone with the peer */
     qntb_update_link(p);
+    /* grants of the session that ended (normally gone with its rx thread) */
+    qntb_fast_drop_peer(p, p->conn_num, false);
 }
 
 /*
@@ -2043,6 +2219,7 @@ static void qntb_peer_bind(QntbPeer *p, QntbConn *c)
 {
     qntb_peer_lost(p);
     p->conn_num = c->num;
+    qntb_fast_drop_peer(p, c->num, true);      /* none of the new session */
 }
 
 static void qntb_check_present(QntbConn *c)
@@ -2216,6 +2393,10 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
     }
     qatomic_set(&c->peer, p);
     qatomic_set(&p->conn, qntb_conn_ref(c));
+    /* the windows may be used again: grants start over on this one */
+    qemu_mutex_lock(&s->fast_lock);
+    p->fast_dead = false;
+    qemu_mutex_unlock(&s->fast_lock);
     qemu_mutex_unlock(&s->tx_lock);
     qntb_conn_put(old);                 /* the peer's reference */
     qatomic_set(&c->bound, true);
@@ -2510,9 +2691,13 @@ static void qntb_enqueue(QntbState *s, QntbMsg *m)
     bool held = false;
 
     qemu_mutex_lock(&s->q_lock);
-    if (c->q_bytes > QNTB_RX_LIMIT && p) {
-        /* we can't read a REVOKE while we wait: stop direct access first */
-        qntb_fast_force_off(p, &p->fast_hold);
+    if (c->q_bytes > QNTB_RX_LIMIT && p && s->fast_local &&
+        qatomic_read(&p->conn) == c) {
+        /*
+         * We can't read a REVOKE while we wait: stop direct access first.
+         * Only the current connection's windows can be mapped.
+         */
+        qntb_fast_hold(p);
         held = true;
     }
     while (c->q_bytes > QNTB_RX_LIMIT && !s->stopping) {
@@ -2524,13 +2709,8 @@ static void qntb_enqueue(QntbState *s, QntbMsg *m)
     qemu_cond_broadcast(&s->q_cond);
     qemu_mutex_unlock(&s->q_lock);
 
-    if (held && s->fast_local) {
-        qemu_mutex_lock(&s->lock);
-        qemu_mutex_lock(&s->fast_lock);
-        p->fast_hold = false;
-        qemu_mutex_unlock(&s->fast_lock);
-        qntb_fast_apply_all(p);
-        qemu_mutex_unlock(&s->lock);
+    if (held) {
+        qntb_fast_unhold(p);
     }
 }
 
@@ -2847,13 +3027,15 @@ static void qntb_conn_run(QntbConn *c)
         }
     }
 
-    /* before anything else: the peer may already reuse its memory */
+    /*
+     * Before anything else: the peer may already reuse its memory. Only
+     * the grants that came on this connection: after a replace, the
+     * peer's windows belong to the new one.
+     */
     p = qatomic_read(&c->peer);
     if (p) {
         qemu_mutex_lock(&s->lock);
-        for (unsigned i = 0; i < s->mw_count; i++) {
-            qntb_fast_drop(p, i);
-        }
+        qntb_fast_drop_peer(p, c->num, false);
         qemu_mutex_unlock(&s->lock);
     }
     qntb_close_rx_fds(c);
@@ -3032,8 +3214,8 @@ static uint32_t qntb_desc_check(QntbState *s, const QntbDesc *d)
     if ((d->flags & ~(DESC_IRQ | DESC_SRC_MW | DESC_DST_MW)) ||
         d->len == 0 || d->len > QNTB_DMA_MAX_LEN ||
         ((d->flags & DESC_SRC_MW) && (d->flags & DESC_DST_MW)) ||
-        ((d->flags & DESC_SRC_MW) && d->src_mw >= s->mw_count) ||
-        ((d->flags & DESC_DST_MW) && d->dst_mw >= s->mw_count)) {
+        ((d->flags & DESC_SRC_MW) && d->src_mw >= s->n_out) ||
+        ((d->flags & DESC_DST_MW) && d->dst_mw >= s->n_out)) {
         return QNTB_DMA_ERR_DESC;
     }
     if ((!(d->flags & DESC_SRC_MW) && d->src + d->len < d->src) ||
@@ -3054,9 +3236,9 @@ static bool qntb_dma_runnable(QntbDmaChan *c)
  */
 static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
 {
-    QntbPeer *p = qntb_peer0(s);
+    QntbPeer *p = NULL;
     QntbDesc *d = &c->cur;
-    uint32_t code = QNTB_OK, gen, tag, chunk, fgen = 0;
+    uint32_t code = QNTB_OK, gen, tag = 0, chunk, fgen = 0;
     uint64_t src, dst, moff = 0;
     bool src_mw, dst_mw, fast = false;
     QntbFastMw *fm = NULL;
@@ -3090,20 +3272,24 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
 
     src_mw = d->flags & DESC_SRC_MW;
     dst_mw = d->flags & DESC_DST_MW;
-    if ((src_mw || dst_mw) && !p->up) {
-        qntb_peer_dropped(p);    /* sender check, §7.4 */
-        qntb_dma_fail(s, c, QNTB_DMA_ERR_LINK);
-        return;
+    if (src_mw || dst_mw) {
+        /* the peer that the outbound window reaches */
+        p = qntb_out_peer(s, src_mw ? d->src_mw : d->dst_mw);
+        if (!p->up) {
+            qntb_peer_dropped(p);    /* sender check, §7.4 */
+            qntb_dma_fail(s, c, QNTB_DMA_ERR_LINK);
+            return;
+        }
+        tag = p->peer_accept;
     }
     chunk = MIN(d->len - c->done, QNTB_DMA_CHUNK);
     src = d->src + c->done;
     dst = d->dst + c->done;
-    tag = p->peer_accept;
     gen = c->gen;
 
     /* through the mapping if the window is live and covers the chunk */
     if ((src_mw || dst_mw) && s->fast_local) {
-        fm = &p->fast[src_mw ? d->src_mw : d->dst_mw];
+        fm = &s->fast[src_mw ? d->src_mw : d->dst_mw];
         moff = src_mw ? src : dst;
         qemu_mutex_lock(&s->fast_lock);
         if (qatomic_read(&fm->live) && fm->mapped && moff < fm->mapped_size) {
@@ -3342,7 +3528,7 @@ static void qntb_reset_bar0(QntbState *s)
             p->up = false;
             p->link_gen++;
             p->down_since_ms = qntb_now_ms();
-            qntb_fast_apply_all(p);
+            qntb_fast_apply_peer(p);
         }
     }
     qntb_any_up_update(s);
@@ -3470,9 +3656,10 @@ static uint32_t qntb_reg_read(QntbState *s, uint32_t off)
     }
 }
 
-static void qntb_xlat_ctrl(QntbState *s, unsigned i, uint32_t val)
+/* XLAT_CTRL of inbound slot (@p, @w). */
+static void qntb_xlat_ctrl(QntbState *s, QntbPeer *p, unsigned w, uint32_t val)
 {
-    QntbMw *mw = &s->mw[i];
+    QntbMw *mw = qntb_slot(s, p, w);
 
     if (!(val & QNTB_XLAT_ENABLE)) {
         /*
@@ -3482,21 +3669,21 @@ static void qntb_xlat_ctrl(QntbState *s, unsigned i, uint32_t val)
         mw->enabled = false;
         mw->err = false;
         /* REVOKE goes ahead of the next SYNC */
-        qntb_fast_offer(qntb_peer0(s));
+        qntb_fast_offer(p);
         return;
     }
     if (mw->enabled) {
         return;
     }
-    if (mw->xlat_addr % qntb_xlat_align(s, i) || mw->xlat_size % (4 * KiB) ||
-        mw->xlat_size == 0 || mw->xlat_size > s->mw_size[i] ||
+    if (mw->xlat_addr % qntb_slot_align(s, w) || mw->xlat_size % (4 * KiB) ||
+        mw->xlat_size == 0 || mw->xlat_size > qntb_out_size(s, w) ||
         mw->xlat_addr + mw->xlat_size < mw->xlat_addr) {
         mw->err = true;
         return;
     }
     mw->enabled = true;
     mw->err = false;
-    qntb_fast_offer(qntb_peer0(s));
+    qntb_fast_offer(p);
 }
 
 /*
@@ -3518,7 +3705,7 @@ static void qntb_peer_db(QntbState *s, uint64_t bits)
             continue;
         }
         qntb_send(p, QNTB_MSG_DB_SET, &d, sizeof(d), NULL, 0);
-        s->peer_posted = true;
+        s->posted_mask |= 1u << p->idx;
     }
 }
 
@@ -3555,7 +3742,7 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
             return;
         }
         qntb_send(p, QNTB_MSG_SPAD_WR, &w, sizeof(w), NULL, 0);
-        s->peer_posted = true;
+        s->posted_mask |= 1u << p->idx;
         return;
     }
     if (off >= QNTB_REG_MW_BASE &&
@@ -3585,7 +3772,7 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
             }
             break;
         case QNTB_MW_XLAT_CTRL:
-            qntb_xlat_ctrl(s, i, val);
+            qntb_xlat_ctrl(s, qntb_peer0(s), i, val);
             break;
         }
         return;
@@ -3789,14 +3976,22 @@ static uint64_t qntb_bar0_read(void *opaque, hwaddr addr, unsigned size)
 }
 
 /*
- * A posted message to the peer and a later direct store into a mapped
- * window must stay in program order (SPEC §13.1). The direct store can't
- * wait, so while a window is live the message is made non-posted.
+ * A posted message to a peer and a later direct store into a mapped window
+ * onto that peer must stay in program order (SPEC §13.1, per pair). The
+ * direct store can't wait, so while a window onto the peer is live the
+ * message is made non-posted. @mask: the peers (pidx bits) sent to.
  */
-static void qntb_order_posted(QntbState *s)
+static void qntb_order_posted(QntbState *s, uint32_t mask)
 {
-    if (qntb_fast_any_live(qntb_peer0(s))) {
-        qntb_sync(s);
+    uint32_t sync = 0;
+
+    for (unsigned i = 0; i < s->n_peers; i++) {
+        if ((mask & (1u << i)) && qntb_fast_any_live(&s->peers[i])) {
+            sync |= 1u << i;
+        }
+    }
+    if (sync) {
+        qntb_sync_mask(s, sync);
     }
 }
 
@@ -3804,10 +3999,10 @@ static void qntb_bar0_write(void *opaque, hwaddr addr, uint64_t val,
                             unsigned size)
 {
     QntbState *s = opaque;
-    bool posted;
+    uint32_t posted;
 
     qemu_mutex_lock(&s->lock);
-    s->peer_posted = false;
+    s->posted_mask = 0;
     if (!qntb_bar0_valid(addr, size)) {
         s->dev_status |= QNTB_DEV_BAD_ACCESS;
     } else if (size != 8 || !qntb_reg_write_db64(s, addr, val)) {
@@ -3815,10 +4010,10 @@ static void qntb_bar0_write(void *opaque, hwaddr addr, uint64_t val,
             qntb_reg_write(s, addr + i, val >> (8 * i));
         }
     }
-    posted = s->peer_posted;
+    posted = s->posted_mask;
     qemu_mutex_unlock(&s->lock);
     if (posted) {
-        qntb_order_posted(s);
+        qntb_order_posted(s, posted);
     }
 }
 
@@ -3832,16 +4027,37 @@ static const MemoryRegionOps qntb_bar0_ops = {
 
 /* ---- MW BARs (outbound, SPEC §7.3) --------------------------------------- */
 
+/*
+ * The outbound window that an access to MW BAR @b at @addr hits: its index,
+ * and the offset in it. Two-node mode: the BAR is the window.
+ */
+static bool qntb_mw_decode(QntbMwBar *b, hwaddr addr, unsigned size,
+                           unsigned *o, uint64_t *off)
+{
+    *o = b->idx;
+    *off = addr;
+    return true;
+}
+
 static uint64_t qntb_mw_read(void *opaque, hwaddr addr, unsigned size)
 {
     QntbMwBar *b = opaque;
     QntbState *s = b->s;
-    QntbPeer *p = qntb_peer0(s);
-    QntbMwOp op = { .mw = b->idx, .len = size, .off = addr };
+    QntbMwOp op = { .len = size };
+    QntbPeer *p;
     uint8_t buf[8];
     uint32_t code;
+    uint64_t off;
+    unsigned o;
 
     qemu_mutex_lock(&s->lock);
+    if (!qntb_mw_decode(b, addr, size, &o, &off)) {
+        qemu_mutex_unlock(&s->lock);
+        return ~0ULL;
+    }
+    p = qntb_out_peer(s, o);
+    op.mw = o;
+    op.off = off;
     if (!p->up) {
         qntb_peer_dropped(p);
         qemu_mutex_unlock(&s->lock);
@@ -3862,12 +4078,21 @@ static void qntb_mw_write(void *opaque, hwaddr addr, uint64_t val,
 {
     QntbMwBar *b = opaque;
     QntbState *s = b->s;
-    QntbPeer *p = qntb_peer0(s);
-    QntbMwOp op = { .id = 0, .mw = b->idx, .len = size, .off = addr };
+    QntbMwOp op = { .id = 0, .len = size };
+    QntbPeer *p;
     uint8_t buf[8];
+    uint64_t off;
+    unsigned o;
 
     stn_le_p(buf, size, val);
     qemu_mutex_lock(&s->lock);
+    if (!qntb_mw_decode(b, addr, size, &o, &off)) {
+        qemu_mutex_unlock(&s->lock);
+        return;
+    }
+    p = qntb_out_peer(s, o);
+    op.mw = o;
+    op.off = off;
     if (!p->up) {
         qntb_peer_dropped(p);
         qemu_mutex_unlock(&s->lock);
@@ -3877,7 +4102,7 @@ static void qntb_mw_write(void *opaque, hwaddr addr, uint64_t val,
     /* posted, and ordered with everything else this end sends */
     qntb_send(p, QNTB_MSG_MW_WR, &op, sizeof(op), buf, size);
     qemu_mutex_unlock(&s->lock);
-    qntb_order_posted(s);
+    qntb_order_posted(s, 1u << p->idx);
 }
 
 static const MemoryRegionOps qntb_mw_ops = {
@@ -3933,8 +4158,8 @@ static void qntb_reset(DeviceState *dev)
 
     qemu_mutex_lock(&s->lock);
     for (unsigned k = 0; k < s->n_peers; k++) {
-        for (unsigned i = 0; i < s->mw_count; i++) {
-            granted |= s->peers[k].grant_out[i];
+        for (unsigned w = 0; w < s->n_out; w++) {
+            granted |= s->peers[k].grant_out[w];
         }
     }
     qntb_reset_bar0(s);
@@ -4206,6 +4431,7 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     }
     /* fabric: pidx i is the rank of the peer's port among the others */
     s->n_peers = s->fabric ? s->ports - 1 : 1;
+    s->n_out = s->mw_count;
     for (unsigned i = 0; i < s->n_peers; i++) {
         s->peers[i].s = s;
         s->peers[i].idx = i;
