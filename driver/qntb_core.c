@@ -125,11 +125,25 @@ static int qntb_link_disable(struct ntb_dev *ntb)
 
 /* ---- memory windows -------------------------------------------------- */
 
+/*
+ * Inbound window (pidx, widx) is the receiving end of peer pidx's outbound
+ * window widx (the meaning IDT gives mw_count(pidx)). Two-node mode has one
+ * peer; fabric mode has mw_count slots for every peer.
+ */
+static bool qntb_slot_valid(struct qntb_dev *q, int pidx, int widx)
+{
+	int peers = q->fabric ? q->peer_cnt : 1;
+
+	return pidx >= 0 && pidx < peers && widx >= 0 && widx < q->mw_count;
+}
+
 static int qntb_mw_count(struct ntb_dev *ntb, int pidx)
 {
-	if (pidx != NTB_DEF_PEER_IDX)
+	struct qntb_dev *q = ntb_qdev(ntb);
+
+	if (!qntb_slot_valid(q, pidx, 0))
 		return -EINVAL;
-	return ntb_qdev(ntb)->mw_count;
+	return q->mw_count;
 }
 
 static int qntb_mw_get_align(struct ntb_dev *ntb, int pidx, int widx,
@@ -139,14 +153,14 @@ static int qntb_mw_get_align(struct ntb_dev *ntb, int pidx, int widx,
 {
 	struct qntb_dev *q = ntb_qdev(ntb);
 
-	if (pidx != NTB_DEF_PEER_IDX || widx < 0 || widx >= q->mw_count)
+	if (!qntb_slot_valid(q, pidx, widx))
 		return -EINVAL;
 	if (addr_align)
-		*addr_align = q->mw[widx].addr_align;
+		*addr_align = q->in[widx].addr_align;
 	if (size_align)
-		*size_align = q->mw[widx].size_align;
+		*size_align = q->in[widx].size_align;
 	if (size_max)
-		*size_max = q->mw[widx].size;
+		*size_max = q->in[widx].size;
 	return 0;
 }
 
@@ -154,11 +168,11 @@ static int qntb_mw_clear_trans(struct ntb_dev *ntb, int pidx, int widx)
 {
 	struct qntb_dev *q = ntb_qdev(ntb);
 
-	if (pidx != NTB_DEF_PEER_IDX || widx < 0 || widx >= q->mw_count)
+	if (!qntb_slot_valid(q, pidx, widx))
 		return -EINVAL;
 	if (READ_ONCE(q->dead))
 		return -ENODEV;
-	qw(q, mw_reg(widx, QNTB_MW_XLAT_CTRL), 0);
+	qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_CTRL), 0);
 	/* Callers free the buffer right after we return (SPEC §7.2, §10.4). */
 	return qntb_barrier(q);
 }
@@ -173,18 +187,20 @@ static int qntb_mw_set_trans(struct ntb_dev *ntb, int pidx, int widx,
 	ret = qntb_mw_clear_trans(ntb, pidx, widx);
 	if (ret)
 		return ret;
-	qw(q, mw_reg(widx, QNTB_MW_XLAT_ADDR), lower_32_bits(addr));
-	qw(q, mw_reg(widx, QNTB_MW_XLAT_ADDR) + 4, upper_32_bits(addr));
-	qw(q, mw_reg(widx, QNTB_MW_XLAT_SIZE), lower_32_bits(size));
-	qw(q, mw_reg(widx, QNTB_MW_XLAT_SIZE) + 4, upper_32_bits(size));
-	qw(q, mw_reg(widx, QNTB_MW_XLAT_CTRL), QNTB_XLAT_ENABLE);
+	qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_ADDR), lower_32_bits(addr));
+	qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_ADDR) + 4,
+	   upper_32_bits(addr));
+	qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_SIZE), lower_32_bits(size));
+	qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_SIZE) + 4,
+	   upper_32_bits(size));
+	qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_CTRL), QNTB_XLAT_ENABLE);
 
-	st = qr(q, mw_reg(widx, QNTB_MW_XLAT_STATUS));
+	st = qr(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_STATUS));
 	if (st == ~0U || (st & QNTB_XLAT_ERR) || !(st & QNTB_XLAT_ACTIVE)) {
-		qw(q, mw_reg(widx, QNTB_MW_XLAT_CTRL), 0);
+		qw(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_CTRL), 0);
 		dev_err(&ntb->pdev->dev,
-			"MW%d translation rejected (status %#x, addr %pad, size %pa)\n",
-			widx, st, &addr, &size);
+			"peer %d MW%d translation rejected (status %#x, addr %pad, size %pa)\n",
+			pidx, widx, st, &addr, &size);
 		return st == ~0U ? -ENODEV : -EINVAL;
 	}
 	return 0;
@@ -358,8 +374,10 @@ static int qntb_peer_spad_write(struct ntb_dev *ntb, int pidx, int sidx, u32 val
  * bit per pidx. PEER_SEL selects the peer that the peer scratchpads reach.
  * A peer doorbell write rings every peer whose link is up; clients split
  * the bits among the ports (ntb_pingpong: bit = port number), so the
- * device must have a doorbell bit for every port. Windows are not there
- * yet (MW_COUNT reads 0), so mw_count() is 0 for every peer.
+ * device must have a doorbell bit for every port. Each outbound window
+ * reaches one fixed peer (OUT_MW[o].TARGET); every peer has mw_count
+ * inbound slots, of which only those its windows reach us through receive
+ * anything.
  */
 static bool qntb_pidx_valid(struct qntb_dev *q, int pidx)
 {
@@ -424,13 +442,6 @@ static int qntb_peer_port_idx(struct ntb_dev *ntb, int port)
 		if (q->peer_port[pidx] == port)
 			return pidx;
 	return -EINVAL;
-}
-
-static int qntb_fabric_mw_count(struct ntb_dev *ntb, int pidx)
-{
-	if (!qntb_pidx_valid(ntb_qdev(ntb), pidx))
-		return -EINVAL;
-	return 0;
 }
 
 /*
@@ -517,7 +528,7 @@ static const struct ntb_dev_ops qntb_fabric_ops = {
 	.link_is_up		= qntb_fabric_link_is_up,
 	.link_enable		= qntb_link_enable,
 	.link_disable		= qntb_link_disable,
-	.mw_count		= qntb_fabric_mw_count,
+	.mw_count		= qntb_mw_count,
 	.mw_get_align		= qntb_mw_get_align,
 	.mw_set_trans		= qntb_mw_set_trans,
 	.mw_clear_trans		= qntb_mw_clear_trans,
@@ -681,19 +692,22 @@ static void qntb_mask_all(struct qntb_dev *q)
 	qw64_db(q, QNTB_REG_DB_MASK_SET, q->db_valid);
 }
 
+/* Link down and every inbound window closed (fabric: every peer's slots) */
 static void qntb_stop(struct qntb_dev *q)
 {
-	int i;
+	int peers = q->fabric ? q->peer_cnt : 1;
+	int pidx, i;
 
 	qw(q, QNTB_REG_LINK_CTRL, 0);
-	for (i = 0; i < q->mw_count; i++)
-		qw(q, mw_reg(i, QNTB_MW_XLAT_CTRL), 0);
+	for (pidx = 0; pidx < peers; pidx++)
+		for (i = 0; i < q->mw_count; i++)
+			qw(q, slot_reg(q, pidx, i, QNTB_MW_XLAT_CTRL), 0);
 	qntb_barrier(q);
 }
 
 /*
  * Fabric mode: own port and the peers' ports. The peers are the other ports
- * in ascending order, and windows are not there yet (MW_COUNT reads 0).
+ * in ascending order. MW_COUNT reads 0: the windows are in OUT_MW/IN_MW.
  */
 static int qntb_read_fabric_config(struct qntb_dev *q)
 {
@@ -731,10 +745,123 @@ static int qntb_read_fabric_config(struct qntb_dev *q)
 	return 0;
 }
 
-static int qntb_read_config(struct qntb_dev *q)
+static u64 qr_u64(struct qntb_dev *q, u32 off)
+{
+	return qr(q, off) | ((u64)qr(q, off + 4) << 32);
+}
+
+/* Size and alignment of inbound slot (pidx, widx) */
+static int qntb_read_slot(struct qntb_dev *q, int pidx, int widx,
+			  struct qntb_mw *m)
+{
+	struct pci_dev *pdev = q->ntb.pdev;
+
+	m->size = qr_u64(q, slot_reg(q, pidx, widx, QNTB_MW_SIZE));
+	m->addr_align = qr(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_ALIGN));
+	m->size_align = qr(q, slot_reg(q, pidx, widx, QNTB_MW_XLAT_SIZE_ALIGN));
+	if (!m->size || !is_power_of_2(m->addr_align) || m->addr_align < SZ_4K ||
+	    !is_power_of_2(m->size_align) || m->size_align < SZ_4K ||
+	    m->addr_align > m->size || m->size_align > m->size) {
+		dev_err(&pdev->dev, "bad peer %d MW%d (size %#llx, alignment %#x, %#x)\n",
+			pidx, widx, (u64)m->size, m->addr_align, m->size_align);
+		return -ENODEV;
+	}
+	return 0;
+}
+
+/* Two-node mode: MW[i] is outbound window i and inbound window i. */
+static int qntb_read_two_node_mws(struct qntb_dev *q)
 {
 	struct pci_dev *pdev = q->ntb.pdev;
 	int i;
+
+	for (i = 0; i < q->mw_count; i++) {
+		u32 bar = qr(q, mw_reg(i, QNTB_MW_BAR));
+
+		if (qntb_read_slot(q, 0, i, &q->in[i]))
+			return -ENODEV;
+		if (bar != QNTB_BAR_MW0 + 2 * i ||
+		    !(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) ||
+		    q->in[i].size > pci_resource_len(pdev, bar)) {
+			dev_err(&pdev->dev, "bad MW%d (bar %u, size %#llx)\n",
+				i, bar, (u64)q->in[i].size);
+			return -ENODEV;
+		}
+		q->mw[i] = q->in[i];
+		q->mw[i].bar = bar;
+		q->mw[i].base = pci_resource_start(pdev, bar);
+		/* Clients ioremap the window themselves; just claim it. */
+		if (pcim_request_region(pdev, bar, DRV_NAME))
+			return -EBUSY;
+	}
+	return 0;
+}
+
+/*
+ * Fabric mode: K = 2 (ports - 1) outbound windows, each reaching one peer
+ * (OUT_MW), and K inbound slots per peer (IN_MW), the same for every peer.
+ */
+static int qntb_read_fabric_mws(struct qntb_dev *q)
+{
+	struct pci_dev *pdev = q->ntb.pdev;
+	struct qntb_mw m;
+	int o, pidx;
+	u32 k;
+
+	k = qr(q, QNTB_REG_OUT_MW_COUNT);
+	if (k != 2 * q->peer_cnt || k > QNTB_MAX_OUT ||
+	    qr(q, QNTB_REG_IN_MW_PER_PEER) != k) {
+		dev_err(&pdev->dev, "bad window count %u for %u peers\n", k,
+			q->peer_cnt);
+		return -ENODEV;
+	}
+	q->mw_count = k;
+	for (o = 0; o < k; o++) {
+		u32 base = QNTB_REG_OUT_MW_BASE + o * QNTB_REG_OUT_MW_STRIDE;
+		u32 bar = qr(q, base + QNTB_OUT_MW_BAR);
+		u32 target = qr(q, base + QNTB_OUT_MW_TARGET);
+		u64 off = qr_u64(q, base + QNTB_OUT_MW_OFFSET);
+		u64 size = qr_u64(q, base + QNTB_OUT_MW_SIZE);
+		u32 pidx = target & QNTB_OUT_MW_TARGET_PIDX;
+
+		if ((bar != QNTB_BAR_MW0 && bar != QNTB_BAR_MW1) ||
+		    !(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) ||
+		    pidx >= q->peer_cnt ||
+		    (target >> QNTB_OUT_MW_TARGET_WIN_SHIFT) != o || !size ||
+		    size > pci_resource_len(pdev, bar) ||
+		    off > pci_resource_len(pdev, bar) - size) {
+			dev_err(&pdev->dev, "bad outbound MW%d (bar %u, target %#x, offset %#llx, size %#llx)\n",
+				o, bar, target, off, size);
+			return -ENODEV;
+		}
+		q->mw[o].bar = bar;
+		q->mw[o].size = size;
+		q->mw[o].base = pci_resource_start(pdev, bar) + off;
+		q->out_pidx[o] = pidx;
+	}
+	for (pidx = 0; pidx < q->peer_cnt; pidx++) {
+		for (o = 0; o < k; o++) {
+			if (qntb_read_slot(q, pidx, o, pidx ? &m : &q->in[o]))
+				return -ENODEV;
+			if (pidx && (m.size != q->in[o].size ||
+				     m.addr_align != q->in[o].addr_align ||
+				     m.size_align != q->in[o].size_align)) {
+				dev_err(&pdev->dev, "peer %d MW%d differs from peer 0\n",
+					pidx, o);
+				return -ENODEV;
+			}
+		}
+	}
+	/* Clients ioremap the windows themselves; just claim the BARs. */
+	if (pcim_request_region(pdev, QNTB_BAR_MW0, DRV_NAME) ||
+	    pcim_request_region(pdev, QNTB_BAR_MW1, DRV_NAME))
+		return -EBUSY;
+	return 0;
+}
+
+static int qntb_read_config(struct qntb_dev *q)
+{
+	struct pci_dev *pdev = q->ntb.pdev;
 
 	q->features = qr(q, QNTB_REG_FEATURES);
 	q->spad_count = qr(q, QNTB_REG_SPAD_COUNT);
@@ -757,38 +884,9 @@ static int qntb_read_config(struct qntb_dev *q)
 		dev_err(&pdev->dev, "bad device configuration\n");
 		return -ENODEV;
 	}
-	if (q->fabric && qntb_read_fabric_config(q))
-		return -ENODEV;
-
-	for (i = 0; i < q->mw_count; i++) {
-		u32 bar = qr(q, mw_reg(i, QNTB_MW_BAR));
-		u64 size = qr(q, mw_reg(i, QNTB_MW_SIZE)) |
-			   ((u64)qr(q, mw_reg(i, QNTB_MW_SIZE) + 4) << 32);
-
-		if (bar != QNTB_BAR_MW0 + 2 * i ||
-		    !(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) ||
-		    !size || size > pci_resource_len(pdev, bar)) {
-			dev_err(&pdev->dev, "bad MW%d (bar %u, size %#llx)\n",
-				i, bar, size);
-			return -ENODEV;
-		}
-		q->mw[i].addr_align = qr(q, mw_reg(i, QNTB_MW_XLAT_ALIGN));
-		q->mw[i].size_align = qr(q, mw_reg(i, QNTB_MW_XLAT_SIZE_ALIGN));
-		if (!is_power_of_2(q->mw[i].addr_align) || q->mw[i].addr_align < SZ_4K ||
-		    !is_power_of_2(q->mw[i].size_align) || q->mw[i].size_align < SZ_4K ||
-		    q->mw[i].addr_align > size || q->mw[i].size_align > size) {
-			dev_err(&pdev->dev, "bad MW%d alignment (%#x, %#x)\n", i,
-				q->mw[i].addr_align, q->mw[i].size_align);
-			return -ENODEV;
-		}
-		q->mw[i].bar = bar;
-		q->mw[i].size = size;
-		q->mw[i].base = pci_resource_start(pdev, bar);
-		/* Clients ioremap the window themselves; just claim it. */
-		if (pcim_request_region(pdev, bar, DRV_NAME))
-			return -EBUSY;
-	}
-	return 0;
+	if (q->fabric)
+		return qntb_read_fabric_config(q) ?: qntb_read_fabric_mws(q);
+	return qntb_read_two_node_mws(q);
 }
 
 static int qntb_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -869,10 +967,10 @@ static int qntb_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	if (q->fabric)
 		dev_info(&pdev->dev,
-			 "qntb %u.%u fabric port %u of %u: %u spads, %u doorbells, %u db vectors\n",
+			 "qntb %u.%u fabric port %u of %u: %u MW, %u spads, %u doorbells, %u db vectors\n",
 			 ver >> 16, ver & 0xffff, q->port, q->peer_cnt + 1,
-			 q->spad_count, (unsigned int)hweight64(q->db_valid),
-			 q->db_vec_count);
+			 q->mw_count, q->spad_count,
+			 (unsigned int)hweight64(q->db_valid), q->db_vec_count);
 	else
 		dev_info(&pdev->dev,
 			 "qntb %u.%u side %c: %u MW, %u spads, %u doorbells, %u db vectors\n",

@@ -95,8 +95,10 @@ static inline void cw(struct qntb_dma_chan *c, u32 field, u32 val)
 /*
  * Without an IOMMU a dma_addr_t is a bus/physical address, so an address
  * inside one of our MW BARs is a request to reach the peer (SPEC §9.1,
- * §10.3). Returns the MW index, -1 for plain local memory, or -EINVAL if the
- * range only partly overlaps a window.
+ * §10.3). Returns the outbound window index (fabric: the window also names
+ * the peer), -1 for plain local memory, or -EINVAL if the range only partly
+ * overlaps a window or touches MW BAR space outside the windows (fabric:
+ * the padding of a BAR).
  */
 static int qntb_dma_classify(struct qntb_dev *q, dma_addr_t addr, size_t len,
 			     u64 *off)
@@ -114,6 +116,14 @@ static int qntb_dma_classify(struct qntb_dev *q, dma_addr_t addr, size_t len,
 		}
 		if (addr < base && len > base - addr)
 			return -EINVAL;		/* starts below, runs into the BAR */
+	}
+	for (i = QNTB_BAR_MW0; i <= QNTB_BAR_MW1; i += 2) {
+		u64 base = pci_resource_start(q->ntb.pdev, i);
+		u64 size = pci_resource_len(q->ntb.pdev, i);
+
+		if (size && addr < base + size &&
+		    (addr >= base || base - addr < len))
+			return -EINVAL;
 	}
 	*off = addr;
 	return -1;

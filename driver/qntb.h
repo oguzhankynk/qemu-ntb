@@ -21,6 +21,7 @@
 #define QNTB_MAX_MWS	2
 #define QNTB_MAX_DBVEC	32
 #define QNTB_MAX_PEERS	7		/* fabric: up to 8 ports */
+#define QNTB_MAX_OUT	(2 * QNTB_MAX_PEERS)	/* fabric: K = 2 (ports - 1) */
 
 struct qntb_dev;
 struct qntb_dma_chan;
@@ -48,7 +49,14 @@ struct qntb_dev {
 	u32 msix_spare;
 	u64 db_valid;
 	bool db_hi;			/* doorbell bits above 31 exist */
-	struct qntb_mw mw[QNTB_MAX_MWS];
+	/*
+	 * mw[]: the mw_count outbound windows (two-node: MW[i], fabric:
+	 * OUT_MW[o], mw_count = K). in[]: alignment and size of inbound slot
+	 * window w, the same for every peer (two-node: MW[w]).
+	 */
+	struct qntb_mw mw[QNTB_MAX_OUT];
+	struct qntb_mw in[QNTB_MAX_OUT];
+	u8 out_pidx[QNTB_MAX_OUT];	/* fabric: the peer window o reaches */
 	struct qntb_vec vec[QNTB_MAX_DBVEC];
 	bool force_link_down;		/* report a down before an up (SPEC §10.2) */
 	int dead;			/* device stopped answering (set once) */
@@ -111,6 +119,15 @@ static inline void qw64_db(struct qntb_dev *q, u32 off, u64 val)
 static inline u32 mw_reg(int widx, u32 field)
 {
 	return QNTB_REG_MW_BASE + widx * QNTB_REG_MW_STRIDE + field;
+}
+
+/* Register of inbound slot (pidx, widx): MW[widx] or IN_MW[pidx][widx] */
+static inline u32 slot_reg(struct qntb_dev *q, int pidx, int widx, u32 field)
+{
+	if (!q->fabric)
+		return mw_reg(widx, field);
+	return QNTB_REG_IN_MW_BASE +
+	       (pidx * q->mw_count + widx) * QNTB_REG_IN_MW_STRIDE + field;
 }
 
 static inline u32 peer_reg(int pidx, u32 field)
