@@ -8,7 +8,10 @@
 # 0..N-2 unmasked. So at port P the peer with pidx P (port P + 1) is never
 # found ready, bit N-1 is never unmasked, and a bit b > P makes it read the
 # descriptors of pidx b, which is port b + 1. The test checks only what is
-# certain: stock, pidx P never ready; fix, every peer ready. Then every VM
+# certain: stock, pidx P never ready and every pidx below P ready (bit b <
+# P is port b, which is pidx b); a pidx above P becomes ready only if port
+# b + 1 has written its descriptors before port b rings, so it is only
+# logged. Fix: every peer ready. Then every VM
 # triggers every interrupt of every peer it found ready, through the MSI
 # window (msi.c: the highest outbound window to that peer), and each VM
 # checks that every interrupt fired once per such sender.
@@ -45,8 +48,8 @@ fi
 D=$(ls -d /sys/kernel/debug/ntb_msi_test/* | head -n 1)
 [ -d "$D" ] || fail "no ntb_msi_test debugfs directory"
 
-# wait until every peer that can be ready is (stock: all but pidx P)
-expect_ready() { [ "$MODE" = fix ] || [ "$1" != "$P" ]; }
+# wait until every peer that must be ready is (stock: pidx below P)
+expect_ready() { [ "$MODE" = fix ] || [ "$1" -lt "$P" ]; }
 t=0
 while [ $t -lt 300 ]; do
     all=1; i=0
@@ -69,6 +72,8 @@ while [ $i -lt $NP ]; do
     if expect_ready $i; then
         [ "$r" = 1 ] && [ "$c" = $IRQS ] && pass "peer$i (port $q) ready, $c interrupts" ||
             fail "peer$i (port $q) ready $r, count $c"
+    elif [ $i -gt $P ]; then
+        log "INFO stock: peer$i (port $q) ready $r: needs port $q's descriptors before port $i rings"
     else
         [ "$r" = 0 ] && pass "stock: peer$i (port $q) never ready (its doorbell bit is read as another peer)" ||
             fail "stock: peer$i (port $q) ready $r"
@@ -78,14 +83,23 @@ while [ $i -lt $NP ]; do
 done
 log "INFO ready peers (pidx):$READY"
 
-# trigger every interrupt of every ready peer once
-for i in $READY; do
-    q=$(port_of $i); c=$(cat $D/peer$i/count); k=0
-    while [ $k -lt $c ]; do echo $k > $D/peer$i/trigger || fail "trigger peer$i irq$k"; k=$((k + 1)); done
-    echo $c > $SYNC/$ME.sent-$q
+# Trigger every interrupt of every ready peer once, one sender port after
+# the other: two messages to the same vector that arrive together may be
+# delivered as one interrupt (an MSI is not a counter), so senders must not
+# overlap.
+t=0
+while [ $t -lt $N ]; do
+    if [ $t = $P ]; then
+        for i in $READY; do
+            q=$(port_of $i); c=$(cat $D/peer$i/count); k=0
+            while [ $k -lt $c ]; do echo $k > $D/peer$i/trigger || fail "trigger peer$i irq$k"; k=$((k + 1)); done
+            echo $c > $SYNC/$ME.sent-$q
+        done
+        sleep 0.5       # MSI writes are posted
+    fi
+    barrier sent$t
+    t=$((t + 1))
 done
-sleep 1         # MSI writes are posted
-barrier sent
 sleep 1
 
 k=0
