@@ -68,6 +68,8 @@ falls back to messages. See [How it works](#how-it-works).
 | `event-lag-ms` | 0 | Test: raise link events this much later; `LINK_STATUS` changes at once (interrupt latency) |
 | `state-lag-ms` | 0 | Test: apply the peer's enable state this much later, so the two ends disagree on the link for that long |
 | `drop-link-down` | `off` | Test: never raise the `LINK_DOWN` event (a driver that misses a link-down); `LINK_STATUS` and `LINK_GEN` still change |
+| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of a call to the peer made from a vCPU or the main loop (barrier SYNC, peer spad read, message-path window read), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones) and the link is dropped. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far). At most 60000. See Limitations |
+| `x-mute-calls` | (none) | Test only: while a file exists at this path, the device leaves SYNC and SPAD_RD requests unanswered and goes on with everything else, keepalives included (a peer that is alive but never answers; `tests/f8-deadline.sh`) |
 
 `mw-count`, the window sizes, `spads` and `doorbells` must be equal on both
 ends. If they differ, `LINK_STATUS.CFG_MISMATCH` is set and the link stays
@@ -161,4 +163,14 @@ Measured with the test suite on a laptop (KVM, debug guest kernel); see
 - A window is resolved when it opens. If the target's RAM layout changes
   later (memory hot-unplug), the old mapping stays until the window closes.
 - No guest IOMMU: DMA and window accesses go to guest physical addresses.
+- A BAR0 read is a barrier (SPEC §4): it waits, holding the BQL, until the
+  peer has applied what this end sent before, and a peer spad read waits for
+  the peer's answer. A peer that is stopped or overloaded holds the read
+  until the peer has been silent for 2 seconds or, if it still sends
+  keepalives, until `call-timeout-ms`. The guest CPU often waits with
+  interrupts off (interrupt handlers, `ntb_pingpong`, the driver's
+  `PEER_SEL` lock) and the whole QEMU main loop waits with it. Default guest
+  watchdogs (hard lockup 10 s, soft lockup 20 s, RCU stall 21 s) allow this;
+  for guests with a `watchdog_thresh` of 1-2 s or short expedited RCU stall
+  timeouts, lower `call-timeout-ms` (SPEC Annex A gives the worst case).
 - Two ends per link; no multi-port topologies.

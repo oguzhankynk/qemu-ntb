@@ -32,7 +32,7 @@ one (`scripts/run-vm.sh` sets `fast-mw=on`); run the suite once more with
 | `p5-dmaengine-client` | `tests/kmod/qntb_dmaclient.ko`: the driver's dmaengine error paths |
 | `p5-reconnect` | B's QEMU is killed and started again: the link goes down and up, spads work |
 | `p7-peer-stall` | B's QEMU is stopped with `SIGSTOP`: A notices within seconds, and the link returns after `SIGCONT` (QEMU device only) |
-| `p7-link-holdoff` | `p5-selftest` with the second end's `link-dwell-ms` at 110: the link hold-off is shared, so neither end comes up first and loses an `ntb_perf` or `ntb_msi_test` command (QEMU device only) |
+| `p7-link-holdoff` | `p5-selftest` with the second end's `link-dwell-ms` at 110 (QEMU device only). The hold-off is shared: one end comes up first, the other when it applies that end's `STATE`, so neither loses an `ntb_perf` or `ntb_msi_test` command sent right after link-up. The case fails unless the VM log shows the option on the device |
 
 `scripts/run-migration.sh` checks that live migration is refused. It passes
 with the QEMU device. With `ntbd` it fails by design: QEMU 11.1.3 does not
@@ -145,7 +145,11 @@ sender. A peer whose link is down reads all ones at once and gets neither
 scratchpad writes nor doorbells, not even after it comes back. Doorbell
 bits pending when the driver is removed are gone after it is loaded again.
 The peer scratchpad ops return all ones or -EINVAL for a bad index
-(`ntb_linkrec`'s `badidx` file).
+(`ntb_linkrec`'s `badidx` file). A doorbell rung while the sender's own link
+is disabled reaches nobody and sets `PEER_DROP` and every peer's bit in
+`PEER_DROP_MASK` (read with `devmem`). Only the sender side of a down link
+is tested: a write still in flight when the target disables cannot be
+timed from a shell.
 
 `tests/f2-windows.sh` checks the memory windows. A fabric device has
 K = 2 (N - 1) outbound windows: low window o (o < N - 1) reaches pidx o,
@@ -154,13 +158,17 @@ the slot `(sender's pidx there, o)`. For every ordered pair of ports, the
 receiver opens its slot for the sender (`peer<pidx>/mw_trans<o>`), the
 sender writes through `peer<pidx>/peer_mw<o>` and reads it back, and the
 receiver finds the data in the slot; a write to a slot that is not open is
-dropped. Then `qntb_dmaclient` copies 4 KiB through every window and back.
-With four VMs the padding at the end of BAR2 and BAR4 reads all ones. Each
-VM logs how long a 256 KiB write through a high window takes: a few
-milliseconds with fast-mw, seconds without. `TEST_ARGS="<vm> replace"`
-then replaces that VM while the others keep their windows to it mapped;
-its new boot opens its slots again and data must flow both ways through
-the new session.
+dropped, and the receiver's `PEER_DROP_MASK` names every sender. Then
+`qntb_dmaclient` copies 4 KiB through every window and back. A 256 KiB
+write through each high window is timed: with fast-mw (the harness writes
+`FAST_MW` to `out/share/fast-mw`) it must take under 250 ms, which only
+direct stores do; without, it is logged (seconds). When N - 1 is not a
+power of two (N = 4, 8, ...), the padding at the end of BAR2 and BAR4 reads
+all ones and sets `BAD_ACCESS` once the windows are closed. The register
+checks need `devmem` in the guest. `TEST_ARGS="<vm> replace"` then
+replaces that VM while the others keep their windows to it mapped; its new
+boot opens its slots again, data must flow both ways through the new
+session, and with fast-mw a 64 KiB write to it must take under 100 ms.
 
 `tests/f4-msi.sh` runs `ntb_msi` with `ntb_msi_test`. With
 `TEST_ARGS=stock` the kernel's module is used. It rings `BIT(own port)`
@@ -175,16 +183,34 @@ interrupt must fire once per such sender.
 pings the next higher port (the highest the lowest) through peer
 scratchpad 0 and doorbell `BIT(port)`. Every port's count must advance,
 every port must ping only its next port, and when the last port leaves, the
-ring closes over the others. `TEST_ARGS` sets the run time in seconds
-(default 10).
+ring closes over the others. `ntb_pingpong` error lines fail the test, from
+the probe on. `TEST_ARGS` sets the run time in seconds (default 10).
 
-`tests/f6-stall.sh` (four VMs) stops the last VM with `.stop` while the
-others run `ntb_tool` traffic among themselves. Peer doorbells go to every
-peer whose link is up, so a register read after one waits for the stopped
-peer too, until its connection times out (about 2 s). The test logs every
-operation slower than 50 ms and checks that the worst one stays near that
-bound, that the stopped peer's link goes down and nothing is slow after
-that, and that the VM comes back after `.cont`.
+`tests/f6-stall.sh` (four VMs, at least three) stops the last VM with
+`.stop` while the others run `ntb_tool` traffic among themselves. Peer
+doorbells go to every peer whose link is up, so a register read after one
+waits for the stopped peer too, until its connection times out (about
+2 s). The test logs every operation slower than 50 ms and checks that the
+worst one stays near that bound, that the stopped peer's link goes down,
+that no operation begun after that takes over 200 ms (one still running
+counts), that the traffic gets back to at least 70 % of its earlier rate,
+and that the VM comes back after `.cont`.
+
+`tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
+last VM runs with the test-only property `x-mute-calls`; while it is
+muted, its device answers neither SYNC nor SPAD_RD but keeps sending
+keepalives. The first VM then makes a barrier read after a posted write
+(a SYNC) and a peer scratchpad read (a SPAD_RD) to it: each wait must end
+at the deadline, the read completes, the link to the muted VM goes down,
+and the QEMU log says why. The other VMs read the first VM's scratchpads
+meanwhile without delay. Run it with
+`QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-deadline.sh`;
+with `QNTB_OPTS_A=call-timeout-ms=4000 TEST_ARGS=4000` the wait outlives
+the 2 s silence timeout, which shows that only the deadline ends it.
+
+`run-vm.sh` writes the NTB `-device` arguments into each VM log. A fabric
+test may write `out/share/expect-log.txt` (lines of `<vm> <regex>`); the
+run fails unless that VM's QEMU log matches each one.
 
 ## Writing a test
 

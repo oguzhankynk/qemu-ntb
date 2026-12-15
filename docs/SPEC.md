@@ -282,7 +282,11 @@ UP = LINK_CTRL.ENABLE (local) ∧ PEER_ENABLED
   end is still held off (`MUST`). Otherwise the end whose hold-off ends first
   comes up, and what it sends right away (a scratchpad command and a
   doorbell) reaches an end whose `LINK_STATUS` still reads 0, which breaks
-  the intent of §13.4. Linux `ntb_perf` loses such a command.
+  the intent of §13.4. Linux `ntb_perf` loses such a command. The
+  guarantee needs both ends to tell each other about their hold-off; an
+  end that does not (the QEMU device before the `held` flag of its `STATE`
+  message, see `docs/protocol.md`) gives the earlier behavior, in which
+  each end counts its own hold-off.
 - If the peer disappears (VM stopped, reset, transport lost),
   `PEER_PRESENT = 0` and `UP = 0`.
 
@@ -798,6 +802,26 @@ to shared memory visible with a memory barrier.
   returns only after the mapping is gone. A reset and BME = 0 do the SYNC
   themselves. A peer process that is frozen cannot confirm; after 2 s the
   link is dropped (see `docs/qemu-device.md`, Limitations).
+- **BAR0 read latency (QEMU-internal device).** A BAR0 read waits, with the
+  BQL held, for a SYNC with every peer that has a posted message of this
+  end in flight (fabric mode: after a peer doorbell, every peer whose link
+  is up), and a `PEER_SPAD` read then for the selected peer's answer. Each
+  such call ends when it is answered, when the peer has sent nothing for
+  2 s, or at the call deadline `call-timeout-ms` (fabric mode default
+  2.5 s, measured from the start of the call, whatever the peer's
+  keepalives say); past it the read completes (a `PEER_SPAD` read returns
+  all ones) and the link to that peer is dropped. Two-node mode has no
+  deadline by default (only the 2 s rule). The calls of one read run one
+  after the other, so the worst case is the number of stalled peers the
+  read needs times the deadline. The guest CPU often waits with interrupts
+  off (the driver's interrupt handler, hardirq clients such as
+  `ntb_pingpong`, the driver's `PEER_SEL` lock), and while one vCPU holds
+  the BQL, other vCPUs that access emulated devices wait too. With default
+  guest watchdog settings (hard lockup 10 s, soft lockup 20 s, RCU stall
+  21 s) this is safe for one or two stalled peers. It is not safe with a
+  `watchdog_thresh` of 1-2 s together with `hardlockup_panic`, with short
+  expedited RCU stall timeouts, or with a deadline times stalled peers
+  above those limits: lower `call-timeout-ms` for such guests.
 
 ## Annex B. Change history
 
