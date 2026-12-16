@@ -338,6 +338,7 @@ typedef struct {
     QntbDesc cur;           /* read once from the ring (SPEC §9.4) */
     uint32_t done;          /* bytes of cur already copied */
     bool inflight;          /* the dma thread works on a chunk unlocked */
+    QntbPeer *inflight_peer;    /* that chunk waits for this peer, or NULL */
     uint32_t inflight_gen;  /* gen when that chunk started */
     uint32_t gen;           /* bumped on stop, reset, error: abandon it */
 } QntbDmaChan;
@@ -570,9 +571,10 @@ struct QntbState {
     uint32_t link_dwell_ms, event_lag_ms, state_lag_ms;
     bool drop_link_down;    /* never raise LINK_DOWN (a missed down) */
     /*
-     * x-mute-calls (test only): while the file at this path exists, SYNC
-     * and SPAD_RD requests get no reply; everything else, keepalives
-     * included, goes on. Shows that call-timeout-ms ends a vCPU's wait.
+     * x-mute-calls (test only): while the file at this path exists, SYNC,
+     * SPAD_RD, MW_RD and acked MW_WR requests get no reply (and the MW
+     * ones are not applied); everything else, keepalives included, goes
+     * on. Shows that call-timeout-ms ends a vCPU's or a DMA chunk's wait.
      */
     char *mute_path;
     QEMUTimer *evt_lag_timer;
@@ -1365,13 +1367,15 @@ static uint32_t qntb_peer_code(uint32_t code)
  * call: a peer that is busy working through earlier messages is not "lost".
  * Only the connection that went silent is dropped.
  *
- * A call made with the BQL held (a vCPU's BAR access: barrier SYNCs, peer
- * spad and message-path window reads; the main loop's SYNCs) also has a
- * deadline, call-timeout-ms from its start, keepalives or not: the guest
- * may wait with interrupts off, and the whole QEMU main loop waits with it.
- * Past the deadline the connection is dropped as above. Calls are made one
- * after the other, so a BAR access that needs k stalled peers can take k
- * times the deadline. The DMA thread holds no BQL and has no deadline.
+ * Every call also has a deadline, call-timeout-ms from its start (if not
+ * 0), keepalives or not. A call made with the BQL held (a vCPU's BAR
+ * access: barrier SYNCs, peer spad and message-path window reads; the main
+ * loop's SYNCs) may keep the guest waiting with interrupts off, and the
+ * whole QEMU main loop with it. A DMA-thread call (MW_RD, MW_WR of a
+ * chunk) holds no BQL, but BME = 0 and a reset wait for the chunk in
+ * flight with the BQL held (qntb_dma_wait). Past the deadline the
+ * connection is dropped as above. Calls are made one after the other, so
+ * a BAR access that needs k stalled peers can take k times the deadline.
  */
 static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
                            void *req, size_t rlen, const void *data,
@@ -1380,8 +1384,8 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
 {
     QntbWaiter w = { .buf = out, .len = olen };
     int64_t start = qntb_now_ms();
-    int64_t deadline = s->call_timeout_ms && bql_locked()
-                       ? start + s->call_timeout_ms : INT64_MAX;
+    int64_t deadline = s->call_timeout_ms ? start + s->call_timeout_ms
+                                          : INT64_MAX;
     bool late = false;
 
     qemu_mutex_lock(&s->resp_lock);
@@ -2262,7 +2266,10 @@ static uint32_t qntb_link_status(QntbState *s)
 
 /* ---- target side (SPEC §6.4) -------------------------------------------- */
 
-/* x-mute-calls (test only): leave SYNC and SPAD_RD requests unanswered. */
+/*
+ * x-mute-calls (test only): leave the requests that expect a reply (SYNC,
+ * SPAD_RD, MW_RD, an acked MW_WR) unanswered and unapplied.
+ */
 static bool qntb_muted(QntbState *s)
 {
     return s->mute_path && access(s->mute_path, F_OK) == 0;
@@ -2597,7 +2604,7 @@ static void qntb_on_mw_wr(QntbPeer *p, const QntbMsg *m)
         return;
     }
     memcpy(&op, m->data, sizeof(op));
-    if (op.len != m->len - sizeof(op)) {
+    if (op.len != m->len - sizeof(op) || (op.id && qntb_muted(s))) {
         return;
     }
     code = qntb_mw_target(p, op.accept, op.mw, op.off, op.len, &addr);
@@ -2625,6 +2632,9 @@ static void qntb_on_mw_rd(QntbPeer *p, const QntbMsg *m)
         return;
     }
     memcpy(&op, m->data, sizeof(op));
+    if (qntb_muted(s)) {
+        return;
+    }
     if (op.len == 0 || op.len > QNTB_DMA_CHUNK) {
         qntb_reply(m->c, op.id, QNTB_DMA_ERR_MW, NULL, 0);
         return;
@@ -3490,6 +3500,7 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
     }
     c->inflight = true;
     c->inflight_gen = gen;
+    c->inflight_peer = fast ? NULL : p;     /* only calls wait for the peer */
     qemu_mutex_unlock(&s->lock);
 
     if (fast) {
@@ -3530,6 +3541,7 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
 
     qemu_mutex_lock(&s->lock);
     c->inflight = false;
+    c->inflight_peer = NULL;
     qemu_cond_broadcast(&s->dma_cond);
     if (c->gen != gen || !c->enabled) {
         return;                 /* stopped or reset meanwhile: abandon */
@@ -3593,6 +3605,47 @@ static void *qntb_dma_thread(void *opaque)
 }
 
 /*
+ * Under lock, with the BQL held: wait until the chunk channel @c has in
+ * flight is over (@any) or, if not @any, until no chunk of a stopped
+ * channel is moving. The chunk's call ends at its deadline; as a safety
+ * net the wait itself is bounded by call-timeout-ms too, and then drops
+ * the connection to the peer the chunk waits for (the call fails at once).
+ * With call-timeout-ms 0 (the two-node default) the wait has no bound.
+ */
+static void qntb_dma_wait(QntbState *s, QntbDmaChan *c, bool any)
+{
+    int64_t deadline = qntb_now_ms() + s->call_timeout_ms;
+    bool dropped = false;
+
+    /* gen moves on stop, reset and error, even if re-enabled since */
+    while (c->inflight &&
+           (any || c->inflight_gen != c->gen || !qntb_bme(s))) {
+        int64_t left = deadline - qntb_now_ms();
+
+        if (!s->call_timeout_ms) {
+            qemu_cond_wait(&s->dma_cond, &s->lock);
+            continue;
+        }
+        if (left <= 0 && !dropped) {
+            QntbPeer *p = c->inflight_peer;
+
+            dropped = true;
+            if (p) {
+                qntb_log(s, QNTB_LOG_ERROR, "qntb: a DMA chunk to the peer "
+                         "did not end within call-timeout-ms (%u ms), "
+                         "dropping the link", s->call_timeout_ms);
+                qemu_mutex_lock(&s->tx_lock);
+                if (p->conn) {
+                    qntb_conn_drop_locked(p->conn);
+                }
+                qemu_mutex_unlock(&s->tx_lock);
+            }
+        }
+        qemu_cond_timedwait(&s->dma_cond, &s->lock, left > 0 ? left : 100);
+    }
+}
+
+/*
  * Under lock: wait until no chunk of a stopped channel is still moving, so
  * that the effect of CTRL.ENABLE = 0, RESET or BME = 0 is guaranteed when a
  * BAR0 read returns (SPEC §4, §9.6).
@@ -3600,12 +3653,7 @@ static void *qntb_dma_thread(void *opaque)
 static void qntb_dma_barrier(QntbState *s)
 {
     for (unsigned i = 0; i < s->dma_channels; i++) {
-        QntbDmaChan *c = &s->dma[i];
-
-        /* gen moves on stop, reset and error, even if re-enabled since */
-        while (c->inflight && (c->inflight_gen != c->gen || !qntb_bme(s))) {
-            qemu_cond_wait(&s->dma_cond, &s->lock);
-        }
+        qntb_dma_wait(s, &s->dma[i], false);
     }
 }
 
@@ -4458,9 +4506,7 @@ static void qntb_reset(DeviceState *dev)
     qemu_cond_broadcast(&s->dma_cond);
     /* function reset: no DMA chunk may still be moving afterwards */
     for (unsigned i = 0; i < s->dma_channels; i++) {
-        while (s->dma[i].inflight) {
-            qemu_cond_wait(&s->dma_cond, &s->lock);
-        }
+        qntb_dma_wait(s, &s->dma[i], true);
     }
     qemu_mutex_unlock(&s->lock);
     /*
