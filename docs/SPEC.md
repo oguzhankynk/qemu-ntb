@@ -810,10 +810,19 @@ to shared memory visible with a memory barrier.
   2 s, or at the call deadline `call-timeout-ms` (fabric mode default
   2.5 s, measured from the start of the call, whatever the peer's
   keepalives say); past it the read completes (a `PEER_SPAD` read returns
-  all ones) and the link to that peer is dropped. Two-node mode has no
-  deadline by default (only the 2 s rule). The calls of one read run one
-  after the other, so the worst case is the number of stalled peers the
-  read needs times the deadline. The guest CPU often waits with interrupts
+  all ones) and the link to that peer goes down at once and is dropped.
+  BME = 0 and a reset wait, with the BQL held, for a DMA chunk in flight,
+  whose call has the same deadline. Two-node mode has no deadline by
+  default (only the 2 s rule; a peer that sends keepalives but never
+  answers holds the read without bound). The calls of one read run one
+  after the other, so the worst case within one read is (the number of
+  stalled peers the read needs + 1) times the deadline: the `PEER_SPAD`
+  target can come back up, stalled, while the read still waits for
+  another peer. A peer that missed a deadline is taken back only after a
+  damping wait (1 s, doubled on every further miss up to 30 s, reset once
+  it answers a call in time), and the setup of its new session (`HELLO`,
+  `HELLO_ACK`, the first `STATE`, `GRANT`) needs no SYNC, so one mute peer
+  costs a read again only after that wait. The guest CPU often waits with interrupts
   off (the driver's interrupt handler, hardirq clients such as
   `ntb_pingpong`, the driver's `PEER_SEL` lock), and while one vCPU holds
   the BQL, other vCPUs that access emulated devices wait too. With default

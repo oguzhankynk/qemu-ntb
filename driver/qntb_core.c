@@ -454,7 +454,10 @@ static int qntb_peer_port_idx(struct ntb_dev *ntb, int port)
  * for the selected peer's answer. A peer that has stopped answering holds
  * the read until the device's call deadline (QEMU device: call-timeout-ms,
  * 2.5 s by default in fabric mode) and is then dropped, so the worst case
- * is the number of stalled peers times that deadline. Here the wait runs
+ * is (the number of stalled peers + 1) times that deadline: the selected
+ * peer may come back, still stalled, while the read waits for another one.
+ * The device takes a peer back only after a damping wait, which bounds how
+ * often one stalled peer costs that again. Here the wait runs
  * with interrupts off, and other CPUs spin on peer_sel_lock meanwhile. That
  * is safe with the default lockup and RCU stall timeouts (10 s and more),
  * not with a watchdog_thresh of 1-2 s or short expedited RCU stall timeouts

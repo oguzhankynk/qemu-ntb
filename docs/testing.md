@@ -147,7 +147,9 @@ bits pending when the driver is removed are gone after it is loaded again.
 The peer scratchpad ops return all ones or -EINVAL for a bad index
 (`ntb_linkrec`'s `badidx` file). A doorbell rung while the sender's own link
 is disabled reaches nobody and sets `PEER_DROP` and every peer's bit in
-`PEER_DROP_MASK` (read with `devmem`). Only the sender side of a down link
+`PEER_DROP_MASK` (read with `devmem`); one that reaches at least one peer
+sets nothing, and with two ports one rung while the only peer is down sets
+`PEER_DROP` too. Only the sender side of a down link
 is tested: a write still in flight when the target disables cannot be
 timed from a shell.
 
@@ -198,15 +200,18 @@ and that the VM comes back after `.cont`.
 
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
-muted, its device answers neither SYNC nor SPAD_RD but keeps sending
-keepalives. The first VM then makes a barrier read after a posted write
-(a SYNC) and a peer scratchpad read (a SPAD_RD) to it: each wait must end
-at the deadline, the read completes, the link to the muted VM goes down,
-and the QEMU log says why. The muted VM connects again at once, and its
-new session's handshake does not count for the barrier: the link comes
-back while the VM is still muted, and the read waits exactly one
-deadline. The other VMs read the first VM's scratchpads
-meanwhile without delay. Run it with
+muted, its device answers no SYNC, SPAD_RD, MW_RD or acked MW_WR but keeps
+sending keepalives. The first VM then, one round each, makes a barrier
+read after a posted write (a SYNC), a peer scratchpad read (a SPAD_RD)
+and, with fast-mw off, clears BME while a DMA copy into the muted VM's
+window waits for its MW_WR: each wait must end at the deadline, once, the
+read completes, the link to the muted VM goes down, and the QEMU log names
+the request. The muted VM stays muted for more reads, which must not wait:
+it connects again at once, the first VM takes it back after a damping
+wait of about 1 s, and the new session needs no SYNC, also with fast-mw,
+where each side has a window open for the other and sends a GRANT. The
+other VMs read the first VM's scratchpads meanwhile without delay. Run it
+with
 `QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-deadline.sh`;
 with `QNTB_OPTS_A=call-timeout-ms=4000 TEST_ARGS=4000` the wait outlives
 the 2 s silence timeout, which shows that only the deadline ends it.

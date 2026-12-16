@@ -68,8 +68,8 @@ falls back to messages. See [How it works](#how-it-works).
 | `event-lag-ms` | 0 | Test: raise link events this much later; `LINK_STATUS` changes at once (interrupt latency) |
 | `state-lag-ms` | 0 | Test: apply the peer's enable state this much later, so the two ends disagree on the link for that long |
 | `drop-link-down` | `off` | Test: never raise the `LINK_DOWN` event (a driver that misses a link-down); `LINK_STATUS` and `LINK_GEN` still change |
-| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of a call to the peer made from a vCPU or the main loop (barrier SYNC, peer spad read, message-path window read), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones) and the link is dropped. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far). At most 60000. See Limitations |
-| `x-mute-calls` | (none) | Test only: while a file exists at this path, the device leaves SYNC and SPAD_RD requests unanswered and goes on with everything else, keepalives included (a peer that is alive but never answers; `tests/f8-deadline.sh`) |
+| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of every call to the peer (barrier SYNC, peer spad read, message-path window read, a DMA chunk's MW_RD or MW_WR), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones), the link to that peer goes down and is dropped, and that peer is taken back only after a damping wait (1 s, doubled on every further miss up to 30 s, reset once it answers a call in time). BME = 0 and a reset wait for a DMA chunk in flight at most this long. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far), and the wait for a DMA chunk has no bound. 100..60000. See Limitations |
+| `x-mute-calls` | (none) | Test only: while a file exists at this path, the device leaves SYNC, SPAD_RD, MW_RD and acked MW_WR requests unanswered (the MW ones unapplied) and goes on with everything else, keepalives included (a peer that is alive but never answers; `tests/f8-deadline.sh`) |
 
 `mw-count`, the window sizes, `spads` and `doorbells` must be equal on both
 ends. If they differ, `LINK_STATUS.CFG_MISMATCH` is set and the link stays
@@ -167,7 +167,12 @@ Measured with the test suite on a laptop (KVM, debug guest kernel); see
   peer has applied what this end sent before, and a peer spad read waits for
   the peer's answer. A peer that is stopped or overloaded holds the read
   until the peer has been silent for 2 seconds or, if it still sends
-  keepalives, until `call-timeout-ms`. The guest CPU often waits with
+  keepalives, until `call-timeout-ms`. In two-node mode that is 0 by
+  default: a peer that sends keepalives but never answers holds the read
+  without bound. With a deadline, one read can take up to (stalled peers
+  + 1) times it (a peer that is back may be stalled again by the time the
+  read reaches it), and the damping wait after a missed deadline bounds
+  how often one such peer costs it again. The guest CPU often waits with
   interrupts off (interrupt handlers, `ntb_pingpong`, the driver's
   `PEER_SEL` lock) and the whole QEMU main loop waits with it. Default guest
   watchdogs (hard lockup 10 s, soft lockup 20 s, RCU stall 21 s) allow this;
