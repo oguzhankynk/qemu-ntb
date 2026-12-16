@@ -141,9 +141,15 @@ connections that carried a message since their last answered `SYNC` that a
 barrier has to cover: every message but `PING`, `RESP`, `SYNC`, `HELLO`,
 `HELLO_ACK`, the first `STATE` of a session (sent when the peer becomes
 present) and a `STATE` whose `enable` and acceptance number are those of the
-last one (only `held` changed). Those are not caused by a guest write on that
-session. A `STATE` that changes `enable` or the acceptance number later
-counts.
+last one (only `held` changed), and `GRANT`. Those are not caused by a
+guest write on that session (a `GRANT` only offers a faster path to what
+the peer may reach anyway). A `STATE` that changes `enable` or the
+acceptance number later counts, and so does `REVOKE`.
+
+A port that misses a call deadline (`call-timeout-ms`) is not bound again
+for a while: 1 s, doubled on every further miss up to 30 s, and reset once
+it answers a call in time. Meanwhile its `HELLO` is refused, and this end
+does not connect to it.
 
 ## Liveness
 
