@@ -4,7 +4,8 @@
 # Every port loads ntb_perf (message mode with message registers, the
 # default; scratchpad mode with QNTB_OPTS=msg=off). Each port saves its
 # info file, then the ports take turns: each runs a test to every peer
-# (CPU copies, 1 MiB in 64 KiB chunks) and saves the result. A module given
+# (CPU copies, 1 MiB in 64 KiB chunks; a test waits at most 20 s for the
+# peer's setup) and saves the result. A module given
 # with EXTRA_SHARE as ntb_perf-fix.ko is loaded instead of the stock one.
 # Results: out/share/perf-<vm>.txt; ntb_perf's kernel log lines are in the
 # VM logs. Checks: the modules load and unload, the info file names every
@@ -56,15 +57,13 @@ S=0; while [ $S -lt $N ]; do
     if [ $P = $S ]; then
         i=0; while [ $i -lt $NP ]; do
             q=$(port_of $i); ok=0
-            for try in 1 2 3 4 5 6 7 8 9 10; do
-                timeout 60 sh -c "echo $i > $D/run" 2>/dev/null && { ok=1; break; }
-                sleep 0.5
-            done
-            { echo "=== run to peer $i (port $q), try $try, ok $ok"; timeout 10 cat $D/run; } >> $OUT 2>&1
+            # a write to run waits until that peer's setup is done
+            timeout 20 sh -c "echo $i > $D/run" 2>/dev/null && ok=1
+            { echo "=== run to peer $i (port $q), ok $ok"; timeout 10 cat $D/run; } >> $OUT 2>&1
             if [ $ok = 1 ]; then
                 log "INFO port $P -> port $q: $(timeout 10 cat $D/run | grep -E 'copied|error' | head -n 1 | sed 's/^ *//')"
             else
-                log "INFO port $P -> port $q: the test did not start (peer not ready)"
+                log "INFO port $P -> port $q: the test did not start within 20 s (the peer's setup is not done)"
             fi
             i=$((i + 1))
         done
@@ -80,5 +79,5 @@ rmmod ntb_perf && pass "ntb_perf removed" || fail "rmmod ntb_perf"
 barrier unloaded
 rmmod ntb_hw_qntb && pass "modules removed" || fail "rmmod ntb_hw_qntb"
 dmesg | grep -E "BUG:|Oops|KASAN|WARNING:" > /tmp/bad
-[ -s /tmp/bad ] && fail "kernel report: $(head -n 2 /tmp/bad | tr '\n' ' ')" || pass "no kernel BUG, Oops, KASAN or WARNING"
+[ -s /tmp/bad ] && fail "kernel report: $(head -n 2 /tmp/bad | tr "\n" " ")" || pass "no kernel bug, oops, KASAN report or warning"
 log "RESULT: $FAILS failures"
