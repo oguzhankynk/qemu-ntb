@@ -14,6 +14,12 @@
  *           which no in-tree client passes: "<r1> <r2> <r3> <w1> <w2> <w3>",
  *           r = ntb_peer_spad_read() in hex, w = ntb_peer_spad_write(),
  *           for (pidx, sidx) = (peer count, 0), (-1, 0), (0, spad count)
+ *   badmsg  read: the same for the message ops:
+ *           "<count> <in> <out> <w1> <w2> <w3> <r1> <r2>",
+ *           count, in, out = ntb_msg_count(), _inbits(), _outbits() (hex),
+ *           w = ntb_peer_msg_write() for (pidx, midx) = (peer count, 0),
+ *           (-1, 0), (0, msg count), r = ntb_msg_read() in hex for midx =
+ *           msg count, -1
  * The record keeps the first RECORD_LEN callbacks and counts the rest.
  */
 #include <linux/debugfs.h>
@@ -128,6 +134,23 @@ static int badidx_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(badidx);
 
+static int badmsg_show(struct seq_file *s, void *unused)
+{
+	struct linkrec *lr = s->private;
+	struct ntb_dev *ntb = lr->ntb;
+	int pc = ntb_peer_port_count(ntb), mc = ntb_msg_count(ntb), pidx;
+
+	seq_printf(s, "%d %llx %llx %d %d %d %x %x\n", mc,
+		   ntb_msg_inbits(ntb), ntb_msg_outbits(ntb),
+		   ntb_peer_msg_write(ntb, pc, 0, 1),
+		   ntb_peer_msg_write(ntb, -1, 0, 1),
+		   ntb_peer_msg_write(ntb, 0, mc, 1),
+		   ntb_msg_read(ntb, &pidx, mc),
+		   ntb_msg_read(ntb, &pidx, -1));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(badmsg);
+
 static int linkrec_probe(struct ntb_client *client, struct ntb_dev *ntb)
 {
 	struct linkrec *lr;
@@ -147,6 +170,7 @@ static int linkrec_probe(struct ntb_client *client, struct ntb_dev *ntb)
 	debugfs_create_file("link", 0600, lr->dir, lr, &link_fops);
 	debugfs_create_file("record", 0400, lr->dir, lr, &record_fops);
 	debugfs_create_file("badidx", 0400, lr->dir, lr, &badidx_fops);
+	debugfs_create_file("badmsg", 0400, lr->dir, lr, &badmsg_fops);
 	return 0;
 }
 

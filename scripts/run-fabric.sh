@@ -6,7 +6,8 @@
 #
 # out/share/fabric.txt holds the VM names in port order, on one line.
 # TEST_ARGS: one line for the test, in out/share/test-args. out/share/fast-mw
-# says whether the devices run with fast-mw (on or off).
+# says whether the devices run with fast-mw (on or off), out/share/qntb-opts
+# holds QNTB_OPTS (the options of every VM's device).
 # FAST_MW, QNTB_OPTS and QNTB_OPTS_<VM> work as in run-vm.sh.
 # Control network: all VMs share a virtio-net L2 network (MAC
 # 52:54:00:42:00:0<port+1>) for traffic that should stay off the NTB device;
@@ -62,6 +63,7 @@ prepare_share
 echo "${VMS[*]}" > "$SHARE/fabric.txt"
 printf '%s\n' "${TEST_ARGS:-}" > "$SHARE/test-args"
 printf '%s\n' "${FAST_MW:-on}" > "$SHARE/fast-mw"
+printf '%s\n' "${QNTB_OPTS:-}" > "$SHARE/qntb-opts"
 FDIR="$RUN/fabric"
 mkdir -p "$FDIR"
 KILL_DELAYS="${KILL_DELAYS:-0 0 0.001 0.002 0.005 0.01 0.02 0.05 0.1 0.2 0.3 0.5}"
