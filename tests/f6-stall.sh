@@ -79,15 +79,16 @@ VI=$((NP - 1))                       # the stopped VM's pidx (highest port)
 cat > /tmp/traffic.sh <<EOF
 #!/bin/bash
 # one line per operation slower than 50 ms: "<start ms> <ms> <op>";
-# /tmp/cur: "<start ms> <op>" of the operation in progress
+# /tmp/cur: "<start ms> <op>" of the operation in progress, replaced
+# atomically (written to /tmp/cur.new, then renamed)
 D=$D; P=$P; VI=$VI; NP=$NP
 ms() { echo \$(( \${EPOCHREALTIME/./} / 1000 )); }
 op() {
     local t0=\$(ms) t1
-    echo "\$t0 \$2" > /tmp/cur
+    echo "\$t0 \$2" > /tmp/cur.new && mv /tmp/cur.new /tmp/cur
     eval "\$1"
     t1=\$(ms)
-    echo "0 idle" > /tmp/cur
+    echo "0 idle" > /tmp/cur.new && mv /tmp/cur.new /tmp/cur
     [ \$((t1 - t0)) -gt 50 ] && echo "\$t0 \$((t1 - t0)) \$2" >> /tmp/slow
     n=\$((n + 1))
 }
@@ -132,6 +133,7 @@ t_after=$(now_ms)
 # an operation that began after the down and is still running
 stuck() {
     read -r t0 what < /tmp/cur
+    [ -n "$t0" ] || { fail "no current operation recorded at $1"; return; }
     [ "$t0" -gt $((t_down + 200)) ] && [ $(($(now_ms) - t0)) -gt 200 ] &&
         fail "$what running for $(($(now_ms) - t0)) ms at $1, started $((t0 - t_down)) ms after the down"
 }
