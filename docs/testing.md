@@ -172,6 +172,20 @@ replaces that VM while the others keep their windows to it mapped; its new
 boot opens its slots again, data must flow both ways through the new
 session, and with fast-mw a 64 KiB write to it must take under 100 ms.
 
+`tests/f2-msg.sh` checks the message registers with `ntb_tool`: the msg
+ops and their answers to bad indexes (`ntb_linkrec`'s `badmsg` file), the
+reset state (`MSG_MASK` 0x000F000F, no source yet), that a message to a
+peer whose link is down or to a `DST` that names no peer fails at once,
+then every ordered pair (each port in turn sends all 4 registers to every
+peer: delivered, and the receiver finds the data and the sender's pidx),
+a full register (a second message fails, from the same or another sender,
+and the first one stays until the receiver clears it), the message event
+(unmasked raises it, masked does not, unmasking a pending bit does), and
+that a peer's messages lose their status bit when its link goes down while
+data and source stay. With `QNTB_OPTS=msg=off` it checks that the device
+and the driver offer no message registers. The register checks need
+`devmem`.
+
 `tests/f4-msi.sh` runs `ntb_msi` with `ntb_msi_test`. With
 `TEST_ARGS=stock` the kernel's module is used. It rings `BIT(own port)`
 but reads bit b as pidx b, so at port P the peer with pidx P never becomes
@@ -183,10 +197,21 @@ interrupt must fire once per such sender.
 
 `tests/f3-pingpong.sh` runs the stock `ntb_pingpong` on every port: each port
 pings the next higher port (the highest the lowest) through peer
-scratchpad 0 and doorbell `BIT(port)`. Every port's count must advance,
-every port must ping only its next port, and when the last port leaves, the
-ring closes over the others. `ntb_pingpong` error lines fail the test, from
-the probe on. `TEST_ARGS` sets the run time in seconds (default 10).
+scratchpad 0, message register 0 and doorbell `BIT(port)`. Every port's
+count must advance, every port must ping only its next port, every pong
+must find the count in message register 0 too, from the port before it,
+and when the last port leaves, the ring closes over the others. With
+`QNTB_OPTS=msg=off` `ntb_pingpong` must use the scratchpad only.
+`ntb_pingpong` error lines fail the test, from the probe on. `TEST_ARGS`
+sets the run time in seconds (default 10).
+
+`tests/f5-perf.sh` records what the stock `ntb_perf` does on a fabric
+(message mode, or scratchpad mode with `QNTB_OPTS=msg=off`): every port
+loads it, saves its info file, and runs a test to every peer in turn; the
+results go to `out/share/perf-<vm>.txt`. It fails only if a module does
+not load or unload, or on a kernel BUG, Oops, KASAN report or WARNING. A
+module given with `EXTRA_SHARE` as `ntb_perf-fix.ko` replaces the stock
+one.
 
 `tests/f6-stall.sh` (four VMs, at least three) stops the last VM with
 `.stop` while the others run `ntb_tool` traffic among themselves. Peer
@@ -215,6 +240,9 @@ with
 `QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-deadline.sh`;
 with `QNTB_OPTS_A=call-timeout-ms=4000 TEST_ARGS=4000` the wait outlives
 the 2 s silence timeout, which shows that only the deadline ends it.
+
+`run-fabric.sh` writes `QNTB_OPTS` to `out/share/qntb-opts`, so a test
+knows, for example, that the devices run with `msg=off`.
 
 `run-vm.sh` writes the NTB `-device` arguments into each VM log. A fabric
 test may write `out/share/expect-log.txt` (lines of `<vm> <regex>`); the

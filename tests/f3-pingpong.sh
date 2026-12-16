@@ -2,13 +2,17 @@
 # Stock ntb_pingpong on every port of a fabric (runs under
 # scripts/run-fabric.sh). ntb_pingpong pings the next higher port whose
 # link is up (the highest port wraps to the lowest): it writes its count to
-# that peer's scratchpad 0 and rings doorbell BIT(that port); a peer
-# doorbell reaches every port, and only the target has the bit unmasked.
-# There are no message registers yet, so only the scratchpad path runs.
-# Checks: every port's count advances, every port pings the next port, the
-# scratchpad values a port receives keep growing, and ntb_pingpong logs no
-# error. Then the last VM unloads ntb_pingpong (its link goes down): the
-# ring closes over the others, whose counts keep advancing.
+# that peer's scratchpad 0 and its message register 0 and rings doorbell
+# BIT(that port); a peer doorbell reaches every port, and only the target
+# has the bit unmasked. Checks: every port's count advances, every port
+# pings the next port, the scratchpad values a port receives keep growing,
+# and ntb_pingpong logs no error. With message registers (the default),
+# each pong also reads message register 0: it must hold the same count as
+# the scratchpad and name the port before us as its source. With
+# QNTB_OPTS=msg=off (out/share/qntb-opts) ntb_pingpong must say that
+# messages are unsupported and use the scratchpad only. Then the last VM
+# unloads ntb_pingpong (its link goes down): the ring closes over the
+# others, whose counts keep advancing.
 # TEST_ARGS: run seconds (default 10).
 ME="$1"
 SHARE=/mnt/share
@@ -30,7 +34,8 @@ N=0; P=-1; LAST=""
 for v in $ALL; do [ "$v" = "$ME" ] && P=$N; N=$((N + 1)); LAST=$v; done
 read -r SECS < $SHARE/test-args; SECS=${SECS:-10}
 DELAY=50
-log "fabric: $ME port $P of $N, ${SECS} s, delay_ms $DELAY"
+MSG=on; grep -q 'msg=off' $SHARE/qntb-opts 2>/dev/null && MSG=off
+log "fabric: $ME port $P of $N, ${SECS} s, delay_ms $DELAY, msg $MSG"
 
 modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko || fail "ntb_hw_qntb"
 barrier loaded
@@ -59,8 +64,21 @@ n=$(wc -l < /tmp/pong); prev=-1; dec=0
 while read -r v; do v=$((v)); [ $v -lt $prev ] && dec=$((dec + 1)); prev=$v; done < /tmp/pong
 [ "$n" -ge "$min" ] && [ $dec = 0 ] && pass "$n pongs, spad values grow to $prev" ||
     fail "$n pongs, $dec times the spad value went back"
-# errors from the probe and link-up too ("Messages unsupported": the
-# device has no message registers yet, and ntb_pingpong uses scratchpads)
+# the message register: same count as the scratchpad, from the port
+# before us (ntb_pingpong logs "Pong spad <v>, msg <v> (port <p>)")
+prevp=$(( (P + N - 1) % N ))
+if [ $MSG = on ]; then
+    dmesg | sed -n 's/.*Pong spad \(0x[0-9a-f]*\), msg \(0x[0-9a-f]*\) (port \([0-9]*\)).*/\1 \2 \3/p' > /tmp/pongm
+    bad=$(awk -v p=$prevp '$1 != $2 || $3 != p' /tmp/pongm | wc -l)
+    [ "$(wc -l < /tmp/pongm)" -ge "$min" ] && [ "$bad" = 0 ] &&
+        pass "$(wc -l < /tmp/pongm) pongs: message 0 holds the count, from port $prevp" ||
+        fail "message path: $bad of $(wc -l < /tmp/pongm) pongs differ ($(awk -v p=$prevp '$1 != $2 || $3 != p' /tmp/pongm | head -n 2 | tr '\n' ';'))"
+    grep -q "Messages unsupported" /tmp/early && fail "ntb_pingpong says messages are unsupported"
+else
+    grep -q "Messages unsupported" /tmp/early && pass "msg=off: ntb_pingpong uses the scratchpad only" ||
+        fail "msg=off: no 'Messages unsupported' from ntb_pingpong"
+fi
+# errors from the probe and link-up too ("Messages unsupported": msg=off)
 grep -iE "ntb_pingpong.*(unsupported|error|fail)" /tmp/early | grep -v "Messages unsupported" &&
     fail "ntb_pingpong error lines (probe, link-up)"
 dmesg | grep -iE "ntb_pingpong.*(unsupported|error|fail)" && fail "ntb_pingpong error lines"
