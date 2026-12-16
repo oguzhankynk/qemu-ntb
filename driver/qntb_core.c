@@ -497,6 +497,122 @@ static int qntb_fabric_peer_spad_write(struct ntb_dev *ntb, int pidx, int sidx,
 	return 0;
 }
 
+/*
+ * Message registers: msg_count inbound ones, and as many outbound ones, each
+ * of which names its target (MSG_OUT[k].DST), so no PEER_SEL is involved.
+ * MSG_STS has the inbound "full" bits at 0 and the outbound "not delivered"
+ * bits at 16, as msg_inbits()/msg_outbits() say. A read of MSG_STS right
+ * after peer_msg_write() sees whether the message was delivered (ntb_perf
+ * relies on that): the device answers a BAR0 read only after the target
+ * has stored or refused the message.
+ */
+static int qntb_msg_count(struct ntb_dev *ntb)
+{
+	return ntb_qdev(ntb)->msg_count;
+}
+
+static u64 qntb_msg_inbits(struct ntb_dev *ntb)
+{
+	return GENMASK_ULL(ntb_qdev(ntb)->msg_count - 1, 0);
+}
+
+static u64 qntb_msg_outbits(struct ntb_dev *ntb)
+{
+	return qntb_msg_inbits(ntb) << QNTB_MSG_STS_OUT_SHIFT;
+}
+
+static u64 qntb_msg_valid(struct ntb_dev *ntb)
+{
+	return qntb_msg_inbits(ntb) | qntb_msg_outbits(ntb);
+}
+
+static u64 qntb_msg_read_sts(struct ntb_dev *ntb)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	u32 sts = READ_ONCE(q->dead) ? 0 : qr(q, QNTB_REG_MSG_STS);
+
+	return sts == ~0U ? 0 : sts & qntb_msg_valid(ntb);
+}
+
+static int qntb_msg_clear_sts(struct ntb_dev *ntb, u64 sts_bits)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+
+	if (READ_ONCE(q->dead))
+		return -ENODEV;
+	/* Bits that do not exist count as clear, as on IDT. */
+	qw(q, QNTB_REG_MSG_STS, sts_bits & qntb_msg_valid(ntb));
+	return 0;
+}
+
+/* MSG_MASK: 1 = that status bit raises no message event. */
+static int qntb_msg_update_mask(struct ntb_dev *ntb, u64 set, u64 clear)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	unsigned long flags;
+
+	if ((set | clear) & ~qntb_msg_valid(ntb))
+		return -EINVAL;
+	if (READ_ONCE(q->dead))
+		return -ENODEV;
+	spin_lock_irqsave(&q->msg_lock, flags);
+	q->msg_mask = (q->msg_mask | set) & ~clear;
+	qw(q, QNTB_REG_MSG_MASK, q->msg_mask);
+	spin_unlock_irqrestore(&q->msg_lock, flags);
+	return 0;
+}
+
+static int qntb_msg_set_mask(struct ntb_dev *ntb, u64 mask_bits)
+{
+	return qntb_msg_update_mask(ntb, mask_bits, 0);
+}
+
+static int qntb_msg_clear_mask(struct ntb_dev *ntb, u64 mask_bits)
+{
+	return qntb_msg_update_mask(ntb, 0, mask_bits);
+}
+
+/*
+ * SRC is the sender's pidx; before the first message it is all ones, and
+ * the pidx reported is then 0, as IDT does for an unknown source, so that a
+ * client indexing its peers by it stays in bounds.
+ */
+static u32 qntb_msg_read(struct ntb_dev *ntb, int *pidx, int midx)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	u32 base = QNTB_REG_MSG_IN_BASE + midx * QNTB_REG_MSG_STRIDE;
+
+	if (midx < 0 || midx >= q->msg_count)
+		return ~0U;
+	if (pidx) {
+		u32 src = qr(q, base + QNTB_MSG_IN_SRC);
+
+		*pidx = qntb_pidx_valid(q, src) ? src : 0;
+	}
+	return qr(q, base + QNTB_MSG_IN_DATA);
+}
+
+/* Callers include hrtimer context (ntb_pingpong). */
+static int qntb_peer_msg_write(struct ntb_dev *ntb, int pidx, int midx, u32 msg)
+{
+	struct qntb_dev *q = ntb_qdev(ntb);
+	u32 base = QNTB_REG_MSG_OUT_BASE + midx * QNTB_REG_MSG_STRIDE;
+	unsigned long flags;
+
+	if (!qntb_pidx_valid(q, pidx) || midx < 0 || midx >= q->msg_count)
+		return -EINVAL;
+	if (READ_ONCE(q->dead))
+		return -ENODEV;
+	/* Order earlier write-combined MW writes before the message (SPEC §13). */
+	wmb();
+	spin_lock_irqsave(&q->msg_lock, flags);
+	qw(q, base + QNTB_MSG_OUT_DST, pidx);
+	qw(q, base + QNTB_MSG_OUT_DATA, msg);
+	spin_unlock_irqrestore(&q->msg_lock, flags);
+	/* The client checks MSG_STS for the outcome. */
+	return 0;
+}
+
 static struct device *qntb_get_dma_dev(struct ntb_dev *ntb)
 {
 	return &ntb->pdev->dev;
@@ -533,38 +649,55 @@ static const struct ntb_dev_ops qntb_ops = {
 /*
  * Fabric mode: port ops, per-peer link, local scratchpads, PEER_SEL for
  * peer scratchpads. Doorbells are one local register; PEER_DB_SET reaches
- * every peer whose link is up.
+ * every peer whose link is up. A device with message registers gets
+ * qntb_fabric_msg_ops: the same and the msg ops.
  */
+#define QNTB_FABRIC_OPS					\
+	.port_number		= qntb_port_number,		\
+	.peer_port_count	= qntb_peer_port_count,		\
+	.peer_port_number	= qntb_peer_port_number,	\
+	.peer_port_idx		= qntb_peer_port_idx,		\
+	.link_is_up		= qntb_fabric_link_is_up,	\
+	.link_enable		= qntb_link_enable,		\
+	.link_disable		= qntb_link_disable,		\
+	.mw_count		= qntb_mw_count,		\
+	.mw_get_align		= qntb_mw_get_align,		\
+	.mw_set_trans		= qntb_mw_set_trans,		\
+	.mw_clear_trans		= qntb_mw_clear_trans,		\
+	.peer_mw_count		= qntb_peer_mw_count,		\
+	.peer_mw_get_addr	= qntb_peer_mw_get_addr,	\
+	.db_valid_mask		= qntb_db_valid_mask,		\
+	.db_vector_count	= qntb_db_vector_count,		\
+	.db_vector_mask		= qntb_db_vector_mask,		\
+	.db_read		= qntb_db_read,			\
+	.db_clear		= qntb_db_clear,		\
+	.db_set			= qntb_db_set,			\
+	.db_read_mask		= qntb_db_read_mask,		\
+	.db_set_mask		= qntb_db_set_mask,		\
+	.db_clear_mask		= qntb_db_clear_mask,		\
+	.peer_db_set		= qntb_peer_db_set,		\
+	.spad_count		= qntb_spad_count,		\
+	.spad_read		= qntb_spad_read,		\
+	.spad_write		= qntb_spad_write,		\
+	.peer_spad_read		= qntb_fabric_peer_spad_read,	\
+	.peer_spad_write	= qntb_fabric_peer_spad_write,	\
+	.get_dma_dev		= qntb_get_dma_dev
+
 static const struct ntb_dev_ops qntb_fabric_ops = {
-	.port_number		= qntb_port_number,
-	.peer_port_count	= qntb_peer_port_count,
-	.peer_port_number	= qntb_peer_port_number,
-	.peer_port_idx		= qntb_peer_port_idx,
-	.link_is_up		= qntb_fabric_link_is_up,
-	.link_enable		= qntb_link_enable,
-	.link_disable		= qntb_link_disable,
-	.mw_count		= qntb_mw_count,
-	.mw_get_align		= qntb_mw_get_align,
-	.mw_set_trans		= qntb_mw_set_trans,
-	.mw_clear_trans		= qntb_mw_clear_trans,
-	.peer_mw_count		= qntb_peer_mw_count,
-	.peer_mw_get_addr	= qntb_peer_mw_get_addr,
-	.db_valid_mask		= qntb_db_valid_mask,
-	.db_vector_count	= qntb_db_vector_count,
-	.db_vector_mask		= qntb_db_vector_mask,
-	.db_read		= qntb_db_read,
-	.db_clear		= qntb_db_clear,
-	.db_set			= qntb_db_set,
-	.db_read_mask		= qntb_db_read_mask,
-	.db_set_mask		= qntb_db_set_mask,
-	.db_clear_mask		= qntb_db_clear_mask,
-	.peer_db_set		= qntb_peer_db_set,
-	.spad_count		= qntb_spad_count,
-	.spad_read		= qntb_spad_read,
-	.spad_write		= qntb_spad_write,
-	.peer_spad_read		= qntb_fabric_peer_spad_read,
-	.peer_spad_write	= qntb_fabric_peer_spad_write,
-	.get_dma_dev		= qntb_get_dma_dev,
+	QNTB_FABRIC_OPS,
+};
+
+static const struct ntb_dev_ops qntb_fabric_msg_ops = {
+	QNTB_FABRIC_OPS,
+	.msg_count		= qntb_msg_count,
+	.msg_inbits		= qntb_msg_inbits,
+	.msg_outbits		= qntb_msg_outbits,
+	.msg_read_sts		= qntb_msg_read_sts,
+	.msg_clear_sts		= qntb_msg_clear_sts,
+	.msg_set_mask		= qntb_msg_set_mask,
+	.msg_clear_mask		= qntb_msg_clear_mask,
+	.msg_read		= qntb_msg_read,
+	.peer_msg_write		= qntb_peer_msg_write,
 };
 
 /* ---- interrupts ------------------------------------------------------ */
@@ -640,7 +773,7 @@ static irqreturn_t qntb_event_isr(int irq, void *data)
 
 	if (!ev || ev == ~0U)
 		return IRQ_NONE;
-	ev &= QNTB_EVT_ALL;
+	ev &= q->fabric ? QNTB_EVT_ALL_FABRIC : QNTB_EVT_ALL;
 	qw(q, QNTB_REG_EVENT_STATUS, ev);
 	if ((ev & (QNTB_EVT_LINK_UP | QNTB_EVT_LINK_DOWN)) && q->fabric)
 		qntb_fabric_report_link(q);
@@ -648,6 +781,9 @@ static irqreturn_t qntb_event_isr(int irq, void *data)
 		qntb_report_link(q, ev);
 	if (ev & (QNTB_EVT_DMA_DONE | QNTB_EVT_DMA_ERR))
 		qntb_dma_event(q);
+	/* The client reads and clears MSG_STS itself. */
+	if (ev & QNTB_EVT_MSG)
+		ntb_msg_event(&q->ntb);
 	return IRQ_HANDLED;
 }
 
@@ -703,7 +839,8 @@ static int qntb_setup_irqs(struct qntb_dev *q)
 
 static void qntb_mask_all(struct qntb_dev *q)
 {
-	qw(q, QNTB_REG_EVENT_MASK, QNTB_EVT_ALL);
+	qw(q, QNTB_REG_EVENT_MASK,
+	   q->fabric ? QNTB_EVT_ALL_FABRIC : QNTB_EVT_ALL);
 	qw64_db(q, QNTB_REG_DB_MASK_SET, q->db_valid);
 }
 
@@ -756,6 +893,21 @@ static int qntb_read_fabric_config(struct qntb_dev *q)
 		ratelimit_state_init(&q->link_rs[i], DEFAULT_RATELIMIT_INTERVAL,
 				     DEFAULT_RATELIMIT_BURST);
 		q->peer_gen[i] = qr(q, peer_reg(i, QNTB_PEER_LINK_GEN));
+	}
+	/* Message registers: none (msg=off) or QNTB_MSG_REGS, reset masked */
+	if (q->features & QNTB_FEAT_MSG) {
+		u32 n = qr(q, QNTB_REG_MSG_COUNT);
+
+		q->msg_mask = qr(q, QNTB_REG_MSG_MASK);
+		if (!n || n > QNTB_MSG_REGS ||
+		    q->msg_mask != (GENMASK(n - 1, 0) |
+				    GENMASK(n - 1, 0) << QNTB_MSG_STS_OUT_SHIFT)) {
+			dev_err(&pdev->dev, "bad message registers (%u, mask %#x)\n",
+				n, q->msg_mask);
+			return -ENODEV;
+		}
+		q->msg_count = n;
+		q->ntb.ops = &qntb_fabric_msg_ops;
 	}
 	return 0;
 }
@@ -922,6 +1074,7 @@ static int qntb_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		q->ntb.ops = &qntb_ops;
 	}
 	spin_lock_init(&q->peer_sel_lock);
+	spin_lock_init(&q->msg_lock);
 	INIT_WORK(&q->dead_work, qntb_dead_work);
 
 	ret = pcim_enable_device(pdev);

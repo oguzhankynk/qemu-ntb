@@ -70,6 +70,9 @@ struct qntb_dev {
 	struct ratelimit_state link_rs[QNTB_MAX_PEERS];	/* link messages */
 	unsigned long force_down;	/* pidx bits reported down for one event */
 	spinlock_t peer_sel_lock;	/* PEER_SEL and the access it selects */
+	u32 msg_count;			/* message registers, 0: none */
+	spinlock_t msg_lock;		/* MSG_OUT[k].DST and .DATA; msg_mask */
+	u32 msg_mask;			/* what we wrote to MSG_MASK */
 
 	/* DMA engine (qntb_dma.c) */
 	u32 dma_chan_count;
