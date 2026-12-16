@@ -4086,27 +4086,29 @@ static void qntb_xlat_ctrl(QntbState *s, QntbPeer *p, unsigned w, uint32_t val)
 /*
  * Under lock: PEER_DB_SET. Fabric mode rings every peer whose link is up
  * (Linux peer_db_set names no peer; clients split the bits among the
- * ports). A peer that is down gets nothing, now or later, and while our
- * own link is enabled that is not a dropped operation: no PEER_DROP. With
- * our link disabled the write reaches nobody, so it is dropped for every
- * peer (SPEC §7.4: UP = 0 on the sender's side).
+ * ports). A peer that is down gets nothing, now or later. If the doorbell
+ * reaches at least one peer, that is not a dropped operation: no
+ * PEER_DROP. If it reaches none (our link disabled, or every peer down:
+ * the fabric's UP, the OR over the peers, is 0), it is dropped for every
+ * peer (SPEC §7.4). Two-node mode: dropped if the one peer is down.
  */
 static void qntb_peer_db(QntbState *s, uint64_t bits)
 {
-    bool enabled = s->link_ctrl & QNTB_LINK_ENABLE;
+    bool reached = false;
 
     for (unsigned i = 0; i < s->n_peers; i++) {
         QntbPeer *p = &s->peers[i];
         QntbDbSet d = { .accept = p->peer_accept, .bits = bits };
 
         if (!p->up) {
-            if (!s->fabric || !enabled) {
-                qntb_peer_dropped(p);
-            }
             continue;
         }
         qntb_send(p, QNTB_MSG_DB_SET, &d, sizeof(d), NULL, 0);
         s->posted_mask |= 1u << p->idx;
+        reached = true;
+    }
+    for (unsigned i = 0; i < s->n_peers && !reached; i++) {
+        qntb_peer_dropped(&s->peers[i]);
     }
 }
 

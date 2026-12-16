@@ -14,7 +14,9 @@
 #   doorbells rung meanwhile reach the other peers but never reach it, not
 #   even after its link is up again. With its own link disabled, the last
 #   VM rings a doorbell: it reaches nobody, so DEV_STATUS.PEER_DROP and
-#   every peer's PEER_DROP_MASK bit are set (devmem).
+#   every peer's PEER_DROP_MASK bit are set (devmem). A doorbell that
+#   reaches at least one peer sets no PEER_DROP; with two ports, the other
+#   one's doorbell reaches nobody and sets it, with the down peer's bit.
 #   Only the sender side is tested here: the senders have seen the link go
 #   down, so they send nothing. The target-side checks (SPEC 6.4: a
 #   disabled target drops what still arrives; 13.7: acceptance numbers)
@@ -162,8 +164,22 @@ else
     timeout 60 sh -c "echo N > $D/peer$VI/link_event" || fail "peer$VI ($LAST) not down"
     check_down_read $VI "peer disabled its link"
     echo $((0xdead)) > $D/peer$VI/spad$P || fail "write to a down peer refused"
+    bar0=$(($(sed -n 1p $(ls -d /sys/bus/pci/drivers/ntb_hw_qntb/0000:* | head -n 1)/resource | cut -d' ' -f1)))
+    command -v devmem > /dev/null || fail "no devmem for the PEER_DROP check"
+    devmem $((bar0 + 0xc)) 32 0xffffffff; devmem $((bar0 + 0x824)) 32 0xffffffff
     echo "s $((1 << (56 + P)))" > $D/peer_db || fail "peer_db write"
     cat $D/db > /dev/null
+    st=$(($(devmem $((bar0 + 0xc)) 32))); dm=$(($(devmem $((bar0 + 0x824)) 32)))
+    if [ $N -gt 2 ]; then
+        [ $((st & 2)) = 0 ] && [ $dm = 0 ] &&
+            pass "a doorbell that reaches the other peers sets no PEER_DROP" ||
+            fail "doorbell to the up peers: DEV_STATUS $(hex $st), PEER_DROP_MASK $(hex $dm), want neither"
+    else
+        [ $((st & 2)) = 2 ] && [ $dm = $((1 << VI)) ] &&
+            pass "a doorbell that reaches no peer (the only one is down) sets PEER_DROP, mask $(hex $dm)" ||
+            fail "doorbell to no peer: DEV_STATUS $(hex $st), PEER_DROP_MASK $(hex $dm), want PEER_DROP and $(hex $((1 << VI)))"
+    fi
+    devmem $((bar0 + 0xc)) 32 0xffffffff; devmem $((bar0 + 0x824)) 32 0xffffffff
     barrier downdone
     timeout 60 sh -c "echo Y > $D/peer$VI/link_event" || fail "peer$VI ($LAST) not up again"
     barrier up2
