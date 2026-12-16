@@ -50,7 +50,8 @@
  * the peer. When the reply arrives, the peer has applied everything this
  * end sent before, and this end has applied everything the peer sent before
  * the reply. Fabric mode does the round trip only with the peers that were
- * sent a state-changing message since the last one (qntb_sync).
+ * sent a state-changing message since the last one (qntb_sync); the
+ * session setup does not count (qntb_send_state).
  *
  * Lock order: resp_lock, then tx_lock, then fast_lock; s->lock, then
  * tx_lock; q_lock only with no other lock held (fast_lock inside it).
@@ -412,8 +413,10 @@ struct QntbConn {
     size_t tx_bytes;
     /*
      * State-changing messages sent on this connection: every type but
-     * PING, RESP and SYNC. sync_seq is the value at the last SYNC that was
-     * answered; a fabric barrier skips the connection while they are equal.
+     * PING, RESP and SYNC, and those sent with QNTB_TX_NO_BARRIER (the
+     * session setup, a STATE that changes only held). sync_seq is the value
+     * at the last SYNC that was answered; a fabric barrier skips the
+     * connection while they are equal.
      */
     uint64_t tx_seq;
     uint64_t sync_seq;
@@ -1034,8 +1037,9 @@ static void qntb_conn_drop(QntbConn *c)
  * with s->lock or the BQL held. Messages go out in the order they were
  * queued. A copy of @pass_fd (-1: none) goes with the message. Returns the
  * connection number, 0 if the message was dropped (@c is gone).
- * QNTB_TX_NO_BARRIER in @type: the message changes nothing that a barrier
- * must cover (qntb_send_state), so it does not count in tx_seq.
+ * QNTB_TX_NO_BARRIER in @type: no guest write of ours caused the message,
+ * so no barrier has to cover it and it does not count in tx_seq (session
+ * setup, see qntb_send_state). Its place in the stream is the same.
  */
 static uint32_t qntb_conn_send_locked(QntbConn *c, uint32_t type,
                                       const void *a, size_t alen,
@@ -1283,11 +1287,18 @@ static bool qntb_held(QntbPeer *p, int64_t now)
 }
 
 /*
- * Under lock: tell the peer our state at time @now. A STATE that changes
- * only held does not count for the barrier (SPEC §4 covers our enable and
- * acceptance number, which the peer applies to what we send; held only
- * tells it when it may come up): a peer whose link is down and that has
- * stalled then costs our BAR0 reads no SYNC.
+ * Under lock: tell the peer our state at time @now. SPEC §4 covers our
+ * enable and acceptance number, which the peer applies to what we send, as
+ * far as a guest write of ours changed them. So these STATEs do not count
+ * for the barrier:
+ * - the first one of a session, sent when the peer becomes present: no
+ *   guest write sent it, and the session (HELLO, HELLO_ACK) does not count
+ *   either;
+ * - one that changes only held, which tells the peer when it may come up.
+ * A peer that went away and is back at once, or whose link is down and
+ * that has stalled, then costs our BAR0 reads no SYNC. A STATE after a
+ * guest write that changes enable or the acceptance number while the peer
+ * is present still counts.
  */
 static void qntb_send_state(QntbPeer *p, int64_t now)
 {
@@ -1297,6 +1308,7 @@ static void qntb_send_state(QntbPeer *p, int64_t now)
         .accept = s->accept,
         .held = qntb_held(p, now),
     };
+    bool first = !p->state_sent && p->present;
     bool held_only = p->state_sent && p->enable_sent == m.enable &&
                      p->accept_sent == m.accept;
 
@@ -1304,11 +1316,15 @@ static void qntb_send_state(QntbPeer *p, int64_t now)
     p->state_sent = true;
     p->enable_sent = m.enable;
     p->accept_sent = m.accept;
-    qntb_send(p, QNTB_MSG_STATE | (held_only ? QNTB_TX_NO_BARRIER : 0), &m,
-              sizeof(m), NULL, 0);
+    qntb_send(p, QNTB_MSG_STATE |
+              (first || held_only ? QNTB_TX_NO_BARRIER : 0), &m, sizeof(m),
+              NULL, 0);
 }
 
-/* Fabric mode sends HELLO v3: who we are follows the configuration. */
+/*
+ * Fabric mode sends HELLO v3: who we are follows the configuration. The
+ * handshake does not count for the barrier (see qntb_send_state).
+ */
 static void qntb_send_hello(QntbConn *c)
 {
     QntbState *s = c->s;
@@ -1327,7 +1343,7 @@ static void qntb_send_hello(QntbConn *c)
         .fabric_id = s->fabric_id,
     };
 
-    qntb_conn_send(c, QNTB_MSG_HELLO, &h,
+    qntb_conn_send(c, QNTB_MSG_HELLO | QNTB_TX_NO_BARRIER, &h,
                    s->fabric ? sizeof(h) : sizeof(h.h), NULL, 0);
 }
 
@@ -2441,7 +2457,8 @@ static void qntb_hello_check(QntbConn *c, const QntbHello *h)
     p->cfg_diff = 0;
     c->got_hello = true;
     p->peer_fast = h->flags & QNTB_HELLO_FAST_MW;
-    qntb_conn_send(c, QNTB_MSG_HELLO_ACK, NULL, 0, NULL, 0);
+    qntb_conn_send(c, QNTB_MSG_HELLO_ACK | QNTB_TX_NO_BARRIER, NULL, 0, NULL,
+                   0);
     qntb_check_present(c);
 }
 

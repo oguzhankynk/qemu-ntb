@@ -106,6 +106,45 @@ what makes the `SYNC` round trip a barrier: when its `RESP` arrives, the
 peer has applied all earlier messages from this end, and this end has
 applied everything the peer sent before the `RESP`.
 
+## Fabric mode
+
+A fabric device (`fabric=`, `port=`, `ports=`) has one connection to every
+other port. Port p listens on `<dir>/port<p>.sock`, connects to every lower
+port and accepts the higher ones.
+
+### HELLO v3
+
+On a fabric connection both ends send `HELLO` with version 3, which adds
+who the sender is to the version 2 payload:
+
+```c
+struct hello_v3 {
+    struct hello h;         /* version 3; mw_count = K = 2 (ports - 1) */
+    uint32_t port;          /* the sender's port */
+    uint32_t ports;         /* ports in the fabric */
+    uint64_t fabric_id;
+};
+```
+
+An accepted connection is unbound until its first `HELLO`; it is closed if
+none comes within 5 s. The `HELLO` is refused (the connection is closed)
+if `fabric_id` or `ports` differ, if `port` is the receiver's own or not
+below `ports`, or if the direction is wrong (an accepting end must see a
+higher port). A valid `HELLO` binds the connection to that port, replacing
+a connection to it that is still open. A configuration difference keeps the
+connection and the link to that port down, as in version 2.
+
+### Barrier
+
+A BAR0 read in fabric mode does the `SYNC` round trip only on the
+connections that carried a message since their last answered `SYNC` that a
+barrier has to cover: every message but `PING`, `RESP`, `SYNC`, `HELLO`,
+`HELLO_ACK`, the first `STATE` of a session (sent when the peer becomes
+present) and a `STATE` whose `enable` and acceptance number are those of the
+last one (only `held` changed). Those are not caused by a guest write on that
+session. A `STATE` that changes `enable` or the acceptance number later
+counts.
+
 ## Liveness
 
 Each end sends `PING` every 500 ms. An end that has received nothing for

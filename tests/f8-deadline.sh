@@ -18,8 +18,10 @@
 # shows that keepalives alone would have kept the vCPU waiting. The SYNC
 # read returns the local value, the SPAD_RD read all ones, and the link to
 # MUTED goes down; the CALLER's QEMU logs the deadline (checked by the
-# harness, expect-log.txt). The other VMs read the CALLER's scratchpads
-# meanwhile, without delay, and their links to MUTED stay up.
+# harness, expect-log.txt). MUTED connects again at once, and its new
+# session needs no SYNC, so the link comes back while it is still muted and
+# the read waits exactly one deadline. The other VMs read the CALLER's
+# scratchpads meanwhile, without delay, and their links to MUTED stay up.
 #
 # Run: QNTB_OPTS_<MUTED>=x-mute-calls=<abs path of out/share>/sync/<muted>.mute
 #      [QNTB_OPTS_A=call-timeout-ms=<ms> TEST_ARGS=<ms>]
@@ -81,10 +83,13 @@ round() {
         wait_file $SYNC/muted-$1 60 || fail "$1: $MUTED did not mute"
         sleep 0.3
         read_$1
+        # check_time saw the link go down; MUTED connects again at once, and
+        # as its new session needs no SYNC, the link comes back while it is
+        # still muted
+        timeout 10 sh -c "echo Y > $D/peer$MI/link_event" &&
+            pass "$1: the link to $MUTED came back while it was muted" ||
+            fail "$1: the link to $MUTED did not come back while it was muted"
         touch $SYNC/measured-$1
-        timeout 30 sh -c "echo N > $D/peer$MI/link_event" &&
-            pass "$1: the link to $MUTED went down" ||
-            fail "$1: the link to $MUTED stayed up"
         wait_file $SYNC/unmuted-$1 60
     else
         # the CALLER's device answers us while its vCPU waits
@@ -102,18 +107,15 @@ round() {
             fail "$1: our link to $MUTED went down"
         wait_file $SYNC/unmuted-$1 60
     fi
-    # MUTED answers again: every link comes back and stays (a link that was
-    # cut by a wait that began while muted may drop once more meanwhile)
+    # MUTED answers again: every link comes back and stays
     sleep $((DL / 1000 + 3))
     up_all "after $1"
     barrier settled-$1
 }
 
 # The wait ends when the device drops the connection; the driver logs the
-# link going down a few ms later. Time it from a marker in the kernel log:
-# the read itself may take longer, because the link comes back while MUTED
-# is still muted, and the next BAR0 read (the driver's interrupt handler,
-# say) waits for its SYNC as well, holding the BQL that every vCPU needs.
+# link going down a few ms later. Time it from a marker in the kernel log;
+# the read itself also includes the shell's own work around it.
 mark() { echo "f8-deadline: $1" > /dev/kmsg; }
 cut_ms() {          # <marker>: ms from the marker to MUTED's link down
     dmesg | awk -v m="f8-deadline: $1" -v d="peer $MI (port $MP): link down" '
@@ -121,22 +123,21 @@ cut_ms() {          # <marker>: ms from the marker to MUTED's link down
         index($0, m) { s = t($0); next }
         s != "" && index($0, d) { printf "%d\n", t($0) - s; exit }'
 }
-# MUTED's device connects again within milliseconds of the drop, and the
-# new session's handshake counts for the barrier: if a BAR0 read (the rest
-# of this one's read(), the interrupt handler) comes before the main loop
-# has raised the link-down interrupt, it waits a second deadline first.
+# MUTED's device connects again within milliseconds of the drop. The new
+# session's handshake and first STATE do not count for the barrier, and
+# nothing of ours goes to MUTED meanwhile, so a BAR0 read that comes before
+# the link-down interrupt (the rest of this one's read(), the interrupt
+# handler) does not wait for MUTED again: exactly one deadline.
 check_time() {      # <what> <marker> <ms the read took>
     c=$(cut_ms $2); lo=$((DL - 50)); hi=$((DL + 1000))
     if [ -n "$c" ] && [ $c -ge $lo ] && [ $c -le $hi ]; then
         pass "$1: the wait ended at the deadline, $c ms (deadline $DL)"
-    elif [ -n "$c" ] && [ $c -ge $((lo + DL)) ] && [ $c -le $((hi + DL)) ]; then
-        pass "$1: two waits ended at the deadline each, $c ms (deadline $DL; the peer was back before the link-down interrupt)"
     else
-        fail "$1: the link went down after '$c' ms, want $lo..$hi (or twice the deadline)"
+        fail "$1: the link went down after '$c' ms, want $lo..$hi"
     fi
     [ -n "$c" ] && [ $DL -gt 2500 ] && [ $c -gt 2500 ] &&
         pass "$1: the wait outlived the 2 s silence timeout: keepalives kept it alive"
-    [ $3 -ge $lo ] && [ $3 -le $((2 * DL + 1500)) ] &&
+    [ $3 -ge $lo ] && [ $3 -le $((DL + 1500)) ] &&
         pass "$1: the read took $3 ms" || fail "$1: the read took $3 ms"
 }
 

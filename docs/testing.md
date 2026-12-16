@@ -202,7 +202,10 @@ muted, its device answers neither SYNC nor SPAD_RD but keeps sending
 keepalives. The first VM then makes a barrier read after a posted write
 (a SYNC) and a peer scratchpad read (a SPAD_RD) to it: each wait must end
 at the deadline, the read completes, the link to the muted VM goes down,
-and the QEMU log says why. The other VMs read the first VM's scratchpads
+and the QEMU log says why. The muted VM connects again at once, and its
+new session's handshake does not count for the barrier: the link comes
+back while the VM is still muted, and the read waits exactly one
+deadline. The other VMs read the first VM's scratchpads
 meanwhile without delay. Run it with
 `QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-deadline.sh`;
 with `QNTB_OPTS_A=call-timeout-ms=4000 TEST_ARGS=4000` the wait outlives
