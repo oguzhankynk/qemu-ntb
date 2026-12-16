@@ -64,6 +64,7 @@ falls back to messages. See [How it works](#how-it-works).
 | `dma-channels` | 4 | DMA channels, 0–8 |
 | `msi-fwd` | `on` | Inbound MSI forwarding (SPEC §7.3), needed by Linux `ntb_msi` |
 | `fast-mw` | `off` | Map the peer's RAM behind the memory windows (needs KVM and shared RAM) |
+| `msg` | `on` | Fabric mode: 4 message registers (`FEATURES.MSG`, Linux `msg_*` ops); `off` hides them (`MSG_COUNT` reads 0), so `ntb_perf` uses its scratchpad mode. All ports of a fabric must agree. Two-node mode has none |
 | `link-dwell-ms` | 100 | After a link drop the link stays down at least this long (SPEC §6.1); 0 turns it off. The hold-off belongs to the link: an end comes up only after both ends are past theirs |
 | `event-lag-ms` | 0 | Test: raise link events this much later; `LINK_STATUS` changes at once (interrupt latency) |
 | `state-lag-ms` | 0 | Test: apply the peer's enable state this much later, so the two ends disagree on the link for that long |

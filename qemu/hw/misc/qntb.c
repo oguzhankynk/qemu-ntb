@@ -167,6 +167,8 @@ enum {
     QNTB_MSG_PING,          /* - : keepalive, sent every QNTB_PING_MS */
     QNTB_MSG_GRANT,         /* QntbGrant + a file descriptor: map this */
     QNTB_MSG_REVOKE,        /* QntbRevoke: stop using the mapping now */
+    QNTB_MSG_MSG_WR,        /* QntbMsgWr: fabric, a message register write */
+    QNTB_MSG_MSG_ACK,       /* QntbMsgAck: fabric, its outcome */
     /* internal events, never on the wire */
     QNTB_EV_CONNECTED = 0x100,
     QNTB_EV_DISCONNECTED,
@@ -197,7 +199,11 @@ typedef struct QEMU_PACKED {
     uint32_t port;
     uint32_t ports;
     uint64_t fabric_id;
+    uint32_t msgs;              /* message registers (MSG_COUNT) */
 } QntbHelloV3;
+
+/* the shortest HELLO v3 we take: without msgs, which then counts as 0 */
+#define QNTB_HELLO_V3_MIN_LEN offsetof(QntbHelloV3, msgs)
 
 typedef struct QEMU_PACKED {
     uint32_t enable;
@@ -249,6 +255,25 @@ typedef struct QEMU_PACKED {
 typedef struct QEMU_PACKED {
     uint32_t mw;
 } QntbRevoke;
+
+/* fabric: write @data into inbound message register @idx of the receiver */
+typedef struct QEMU_PACKED {
+    uint32_t accept;
+    uint32_t idx;
+    uint32_t data;
+} QntbMsgWr;
+
+/* the receiver's answer to a QntbMsgWr */
+typedef struct QEMU_PACKED {
+    uint32_t idx;
+    uint32_t status;            /* QNTB_MSG_ACK_* */
+} QntbMsgAck;
+
+enum {
+    QNTB_MSG_ACK_OK = 0,        /* stored */
+    QNTB_MSG_ACK_FULL = 1,      /* the register still held a message */
+    QNTB_MSG_ACK_REFUSED = 2,   /* SPEC §6.4 check failed, no such register */
+};
 
 /* code: 0 ok, otherwise the DMA error code the sender should report */
 typedef struct QEMU_PACKED {
@@ -490,6 +515,13 @@ struct QntbPeer {
      * ends. The sender side lives in QntbState.fast[], per outbound window.
      */
     bool grant_out[QNTB_MAX_OUT];   /* under lock */
+
+    /*
+     * Message registers: MSG_WRs to this peer from outbound register k on
+     * the current session that wait for their MSG_ACK (under lock). If the
+     * session ends first, they count as not delivered.
+     */
+    uint32_t msg_pend[QNTB_MSG_REGS];
     /* under fast_lock */
     bool fast_dead;             /* the current connection is being dropped */
     unsigned fast_hold;         /* its rx thread is blocked: can't see REVOKE */
@@ -540,6 +572,7 @@ struct QntbState {
     uint32_t dma_channels;
     bool msi_fwd;
     bool fast_mw;
+    bool msg;                   /* fabric: message registers (msg=on) */
     uint32_t call_timeout_ms;   /* deadline of calls under the BQL, 0: none */
     uint32_t posted_mask;       /* pidx bits: a posted message went out */
 
@@ -576,6 +609,14 @@ struct QntbState {
     uint32_t peer_drop_mask;    /* W1C, bit = pidx */
     bool any_up;                /* LINK_STATUS.UP: some peer is up */
     uint32_t any_up_gen;        /* LINK_GEN: changes of any_up */
+    /* message registers (fabric, msg=on: msg_count = QNTB_MSG_REGS) */
+    uint32_t msg_count;
+    uint32_t msg_sts;
+    uint32_t msg_mask;
+    uint32_t msg_in_data[QNTB_MSG_REGS];
+    uint32_t msg_in_src[QNTB_MSG_REGS];
+    uint32_t msg_out_dst[QNTB_MSG_REGS];
+    uint32_t msg_out_data[QNTB_MSG_REGS];
     bool refuse_logged;         /* a refusal without a valid port was logged */
     /*
      * Test knobs for harsher link timing (all off by default):
@@ -933,11 +974,17 @@ static void qntb_irq_bh(void *opaque)
     }
 }
 
+/* EVENT_STATUS bits that exist: fabric mode adds MSG */
+static uint32_t qntb_evt_all(QntbState *s)
+{
+    return s->fabric ? QNTB_EVT_ALL_FABRIC : QNTB_EVT_ALL;
+}
+
 static void qntb_raise_event(QntbState *s, uint32_t bits)
 {
     uint32_t before = s->event_status & ~s->event_mask;
 
-    s->event_status |= bits & QNTB_EVT_ALL;
+    s->event_status |= bits & qntb_evt_all(s);
     if ((s->event_status & ~s->event_mask) & ~before) {
         qntb_trigger(s, QNTB_VEC_EVENT);
     }
@@ -1026,6 +1073,7 @@ static void qntb_fast_kill(QntbPeer *p);
 static bool qntb_conn_current(QntbConn *c);
 static void qntb_update_link(QntbPeer *p);
 static void qntb_peer_dropped(QntbPeer *p);
+static void qntb_msg_peer_down(QntbPeer *p);
 
 /*
  * Drop connection @c, unless it has ended already: its rx thread sees EOF
@@ -1364,6 +1412,7 @@ static void qntb_send_hello(QntbConn *c)
         .port = s->port,
         .ports = s->ports,
         .fabric_id = s->fabric_id,
+        .msgs = s->msg_count,
     };
 
     qntb_conn_send(c, QNTB_MSG_HELLO | QNTB_TX_NO_BARRIER, &h,
@@ -2195,6 +2244,7 @@ static void qntb_update_link(QntbPeer *p)
     p->link_gen++;
     if (!want) {
         p->down_since_ms = now;
+        qntb_msg_peer_down(p);
         if (s->link_dwell_ms) {
             /* tell the peer now, and again when the hold-off is over */
             if (p->present) {
@@ -2437,6 +2487,235 @@ static bool qntb_msi_forward(QntbState *s, uint64_t addr, const uint8_t *data,
     return false;
 }
 
+/* ---- message registers (fabric mode) ------------------------------------ */
+
+/*
+ * MSG_COUNT inbound and as many outbound registers (msg=on, fabric mode
+ * only). Writing MSG_OUT[k].DATA sends MSG_WR(k, DATA) to peer DST. The
+ * receiver stores it in MSG_IN[k] with SRC = the sender's pidx there and
+ * sets MSG_STS bit k, if that bit is clear; otherwise the register is full.
+ * Either way it answers MSG_ACK, which the sender applies in stream order,
+ * before the reply to a later SYNC: a BAR0 read after the write (ntb_perf
+ * reads MSG_STS at once) sees MSG_STS bit 16 + k set if the message was not
+ * delivered (full, refused, DST names no peer, the link was down, or the
+ * session ended before the MSG_ACK). This is IDT's model: an outbound
+ * status bit says that the last message could not be delivered.
+ *
+ * MSG_WR is a posted message on the connection to DST, like SPAD_WR and
+ * DB_SET: it reaches the receiver after everything this end sent to that
+ * peer before it (SPEC §13), and it counts for the barrier.
+ *
+ * When a peer's link goes down, the inbound status bits of the registers
+ * it filled are cleared, so that a message it left half sent does not
+ * block the other senders; DATA and SRC keep their values (a reader racing
+ * the clear still gets a valid pidx). Known limitation: a guest that has
+ * already seen such a bit may clear it after the clear, when a second
+ * sender's message, acknowledged meanwhile, sits there: that message is
+ * then lost. It needs a peer loss during that read; not handled.
+ */
+static uint32_t qntb_msg_valid(QntbState *s)
+{
+    uint32_t m = (1u << s->msg_count) - 1;
+
+    return m | m << QNTB_MSG_STS_OUT_SHIFT;
+}
+
+/*
+ * Under lock: set MSG_STS @bits. MSG is raised when an unmasked status bit
+ * becomes set (as doorbells: a client that has not cleared the first
+ * message still hears of a second one in another register).
+ */
+static void qntb_msg_set_sts(QntbState *s, uint32_t bits)
+{
+    uint32_t newly = bits & qntb_msg_valid(s) & ~s->msg_sts;
+
+    s->msg_sts |= newly;
+    if (newly & ~s->msg_mask) {
+        qntb_raise_event(s, QNTB_EVT_MSG);
+    }
+}
+
+/* Under lock: the message from outbound register @k was not delivered. */
+static void qntb_msg_failed(QntbState *s, unsigned k)
+{
+    qntb_msg_set_sts(s, 1u << (QNTB_MSG_STS_OUT_SHIFT + k));
+}
+
+/* Under lock: a write of MSG_MASK; unmasking a pending bit raises MSG. */
+static void qntb_msg_mask_write(QntbState *s, uint32_t val)
+{
+    uint32_t unmasked = s->msg_mask & ~val;
+
+    s->msg_mask = val & qntb_msg_valid(s);
+    if (unmasked & s->msg_sts) {
+        qntb_raise_event(s, QNTB_EVT_MSG);     /* SPEC §5.1 resend rule */
+    }
+}
+
+/* Under lock: MSG_OUT[@k].DATA was written. */
+static void qntb_msg_send(QntbState *s, unsigned k, uint32_t data)
+{
+    uint32_t dst = s->msg_out_dst[k];
+    QntbPeer *p = dst < s->n_peers ? &s->peers[dst] : NULL;
+    QntbMsgWr w = { .idx = k, .data = data };
+
+    s->msg_out_data[k] = data;
+    if (!p) {
+        qntb_msg_failed(s, k);      /* no peer to name in PEER_DROP_MASK */
+        return;
+    }
+    if (!p->up) {
+        qntb_peer_dropped(p);       /* SPEC §7.4 */
+        qntb_msg_failed(s, k);
+        return;
+    }
+    w.accept = p->peer_accept;
+    if (!qntb_send(p, QNTB_MSG_MSG_WR, &w, sizeof(w), NULL, 0)) {
+        qntb_msg_failed(s, k);      /* the connection has just ended */
+        return;
+    }
+    p->msg_pend[k]++;
+    s->posted_mask |= 1u << p->idx;
+}
+
+/* Under lock: MSG_WR from peer @p on its current connection @c. */
+static void qntb_on_msg_wr(QntbPeer *p, QntbConn *c, const QntbMsg *m)
+{
+    QntbState *s = p->s;
+    QntbMsgAck a = { .status = QNTB_MSG_ACK_OK };
+    QntbMsgWr w;
+
+    if (m->len < sizeof(w)) {
+        return;
+    }
+    memcpy(&w, m->data, sizeof(w));
+    a.idx = w.idx;
+    if (w.idx >= s->msg_count || !qntb_accepts(p, w.accept)) {
+        a.status = QNTB_MSG_ACK_REFUSED;
+    } else if (s->msg_sts & (1u << w.idx)) {
+        a.status = QNTB_MSG_ACK_FULL;
+    } else {
+        s->msg_in_data[w.idx] = w.data;
+        s->msg_in_src[w.idx] = p->idx;
+        qntb_msg_set_sts(s, 1u << w.idx);
+    }
+    /* a reply: nothing a barrier of ours has to cover */
+    qntb_conn_send(c, QNTB_MSG_MSG_ACK | QNTB_TX_NO_BARRIER, &a, sizeof(a),
+                   NULL, 0);
+}
+
+/* Under lock: MSG_ACK from peer @p on its current connection. */
+static void qntb_on_msg_ack(QntbPeer *p, const QntbMsg *m)
+{
+    QntbState *s = p->s;
+    QntbMsgAck a;
+
+    if (m->len < sizeof(a)) {
+        return;
+    }
+    memcpy(&a, m->data, sizeof(a));
+    /* none pending: sent before a reset, which forgot it */
+    if (a.idx >= s->msg_count || !p->msg_pend[a.idx]) {
+        return;
+    }
+    p->msg_pend[a.idx]--;
+    if (a.status != QNTB_MSG_ACK_OK) {
+        qntb_msg_failed(s, a.idx);
+    }
+}
+
+/* Under lock: the session with @p ended; its unanswered messages failed. */
+static void qntb_msg_peer_lost(QntbPeer *p)
+{
+    for (unsigned k = 0; k < QNTB_MSG_REGS; k++) {
+        if (p->msg_pend[k]) {
+            p->msg_pend[k] = 0;
+            qntb_msg_failed(p->s, k);
+        }
+    }
+}
+
+/*
+ * Under lock: the link to @p went down. Empty the inbound registers it
+ * filled (MSG_STS only, see the top of this section).
+ */
+static void qntb_msg_peer_down(QntbPeer *p)
+{
+    QntbState *s = p->s;
+
+    for (unsigned k = 0; k < s->msg_count; k++) {
+        if (s->msg_in_src[k] == p->idx) {
+            s->msg_sts &= ~(1u << k);
+        }
+    }
+}
+
+/* Under lock: reset the message registers (SPEC §8). */
+static void qntb_msg_reset(QntbState *s)
+{
+    s->msg_sts = 0;
+    s->msg_mask = QNTB_MSG_MASK_RESET & qntb_msg_valid(s);
+    for (unsigned k = 0; k < QNTB_MSG_REGS; k++) {
+        s->msg_in_data[k] = 0;
+        s->msg_in_src[k] = ~0u;
+        s->msg_out_dst[k] = 0;
+        s->msg_out_data[k] = 0;
+    }
+    /* MSG_ACKs still on their way are ignored */
+    for (unsigned i = 0; i < s->n_peers; i++) {
+        memset(s->peers[i].msg_pend, 0, sizeof(s->peers[i].msg_pend));
+    }
+}
+
+/* Under lock: a read of the message registers (msg_count > 0). */
+static uint32_t qntb_msg_read(QntbState *s, uint32_t off)
+{
+    unsigned k;
+
+    if (off >= QNTB_REG_MSG_IN_BASE &&
+        off < QNTB_REG_MSG_IN_BASE + QNTB_REG_MSG_STRIDE * s->msg_count) {
+        k = (off - QNTB_REG_MSG_IN_BASE) / QNTB_REG_MSG_STRIDE;
+        return off % QNTB_REG_MSG_STRIDE == QNTB_MSG_IN_DATA ?
+               s->msg_in_data[k] : s->msg_in_src[k];
+    }
+    if (off >= QNTB_REG_MSG_OUT_BASE &&
+        off < QNTB_REG_MSG_OUT_BASE + QNTB_REG_MSG_STRIDE * s->msg_count) {
+        k = (off - QNTB_REG_MSG_OUT_BASE) / QNTB_REG_MSG_STRIDE;
+        return off % QNTB_REG_MSG_STRIDE == QNTB_MSG_OUT_DST ?
+               s->msg_out_dst[k] : s->msg_out_data[k];
+    }
+    switch (off) {
+    case QNTB_REG_MSG_STS:      return s->msg_sts;
+    case QNTB_REG_MSG_MASK:     return s->msg_mask;
+    default:                    return 0;
+    }
+}
+
+/* Under lock: a write of the message registers (msg_count > 0). */
+static void qntb_msg_write(QntbState *s, uint32_t off, uint32_t val)
+{
+    unsigned k;
+
+    if (off >= QNTB_REG_MSG_OUT_BASE &&
+        off < QNTB_REG_MSG_OUT_BASE + QNTB_REG_MSG_STRIDE * s->msg_count) {
+        k = (off - QNTB_REG_MSG_OUT_BASE) / QNTB_REG_MSG_STRIDE;
+        if (off % QNTB_REG_MSG_STRIDE == QNTB_MSG_OUT_DST) {
+            s->msg_out_dst[k] = val;
+        } else {
+            qntb_msg_send(s, k, val);
+        }
+        return;
+    }
+    switch (off) {
+    case QNTB_REG_MSG_STS:
+        s->msg_sts &= ~val;
+        break;
+    case QNTB_REG_MSG_MASK:
+        qntb_msg_mask_write(s, val);
+        break;
+    }
+}
+
 /* ---- apply thread: messages from the peer -------------------------------- */
 
 /*
@@ -2469,6 +2748,7 @@ static void qntb_peer_lost(QntbPeer *p)
     p->state_sent = false;          /* the next session starts afresh */
     p->peer_fast = false;
     memset(p->grant_out, 0, sizeof(p->grant_out));  /* gone with the peer */
+    qntb_msg_peer_lost(p);
     qntb_update_link(p);
     /* grants of the session that ended (normally gone with its rx thread) */
     qntb_fast_drop_peer(p, p->conn_num, false);
@@ -2500,8 +2780,11 @@ static void qntb_check_present(QntbConn *c)
     }
 }
 
-/* The QNTB_PEER_CFG_* bits in which the peer's configuration differs. */
-static uint32_t qntb_cfg_diff(QntbState *s, const QntbHello *h)
+/*
+ * The QNTB_PEER_CFG_* bits in which the peer's configuration differs.
+ * @msgs: the peer's message registers (two-node mode: 0, as ours).
+ */
+static uint32_t qntb_cfg_diff(QntbState *s, const QntbHello *h, uint32_t msgs)
 {
     uint32_t d = 0;
 
@@ -2517,15 +2800,18 @@ static uint32_t qntb_cfg_diff(QntbState *s, const QntbHello *h)
     if (h->doorbells != s->doorbells) {
         d |= QNTB_PEER_CFG_DOORBELLS;
     }
+    if (msgs != s->msg_count) {
+        d |= QNTB_PEER_CFG_MSG;
+    }
     return d;
 }
 
 /* Under lock: the peer's HELLO, on its current connection @c. */
-static void qntb_hello_check(QntbConn *c, const QntbHello *h)
+static void qntb_hello_check(QntbConn *c, const QntbHello *h, uint32_t msgs)
 {
     QntbState *s = c->s;
     QntbPeer *p = c->peer;
-    uint32_t diff = qntb_cfg_diff(s, h);
+    uint32_t diff = qntb_cfg_diff(s, h, msgs);
 
     if (diff) {
         /* SPEC §11: PEER_PRESENT stays 0, the link does not come up. */
@@ -2563,7 +2849,7 @@ static void qntb_on_hello(QntbConn *c, const QntbMsg *m)
     if (h.version != QNTB_PROTO_VERSION) {
         h.mw_count = ~0u;           /* counts as a configuration mismatch */
     }
-    qntb_hello_check(c, &h);
+    qntb_hello_check(c, &h, 0);
 }
 
 /*
@@ -2609,15 +2895,15 @@ static QntbPeer *qntb_peer_of_port(QntbState *s, uint32_t port)
 static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
 {
     QntbState *s = c->s;
-    QntbHelloV3 h;
+    QntbHelloV3 h = { 0 };
     QntbPeer *p;
     QntbConn *old;
 
-    if (m->len < sizeof(h)) {
+    if (m->len < QNTB_HELLO_V3_MIN_LEN) {
         qntb_refuse(c, NULL, "not a fabric HELLO (%u bytes)", m->len);
         return;
     }
-    memcpy(&h, m->data, sizeof(h));
+    memcpy(&h, m->data, MIN(m->len, sizeof(h)));
     if (h.h.version != QNTB_PROTO_FABRIC) {
         qntb_refuse(c, NULL, "protocol version %u", h.h.version);
         return;
@@ -2679,7 +2965,7 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
     qntb_log(s, QNTB_LOG_INFO, "qntb: port %u: port %u connected%s", s->port,
              p->port, old ? ", replacing its old connection" : "");
     qntb_peer_bind(p, c);
-    qntb_hello_check(c, &h.h);
+    qntb_hello_check(c, &h.h, h.msgs);
 }
 
 static void qntb_on_mw_wr(QntbPeer *p, const QntbMsg *m)
@@ -2902,6 +3188,16 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
 
             memcpy(&call, m->data, sizeof(call));
             qntb_reply(c, call.id, QNTB_OK, NULL, 0);
+        }
+        break;
+    case QNTB_MSG_MSG_WR:
+        if (s->fabric) {            /* two-node mode has no message registers */
+            qntb_on_msg_wr(p, c, m);
+        }
+        break;
+    case QNTB_MSG_MSG_ACK:
+        if (s->fabric) {
+            qntb_on_msg_ack(p, m);
         }
         break;
     default:
@@ -3886,7 +4182,8 @@ static void qntb_reset_bar0(QntbState *s)
     s->event_status = 0;
     s->evt_lag_bits = 0;            /* a lagged event must not outlive reset */
     timer_del(s->evt_lag_timer);
-    s->event_mask = QNTB_EVT_ALL;
+    s->event_mask = qntb_evt_all(s);
+    qntb_msg_reset(s);
     s->db_status = 0;
     s->db_mask = qntb_db_valid(s);
     memset(s->spad, 0, sizeof(s->spad));
@@ -3996,7 +4293,10 @@ static uint32_t qntb_fabric_read(QntbState *s, uint32_t off)
     case QNTB_REG_PEER_DROP_MASK: return s->peer_drop_mask;
     case QNTB_REG_OUT_MW_COUNT: return s->n_out;
     case QNTB_REG_IN_MW_PER_PEER: return s->n_out;
-    default:                    return 0;
+    case QNTB_REG_MSG_COUNT:    return s->msg_count;
+    default:
+        /* the other message registers: reserved with msg=off */
+        return s->msg_count ? qntb_msg_read(s, off) : 0;
     }
 }
 
@@ -4030,7 +4330,8 @@ static uint32_t qntb_reg_read(QntbState *s, uint32_t off)
         return QNTB_FEAT_SPAD | QNTB_FEAT_PEER_SPAD_READ |
                (s->dma_channels ? QNTB_FEAT_DMA : 0) |
                (s->msi_fwd ? QNTB_FEAT_MSI_FWD : 0) |
-               (s->fabric ? QNTB_FEAT_FABRIC : 0);
+               (s->fabric ? QNTB_FEAT_FABRIC : 0) |
+               (s->msg_count ? QNTB_FEAT_MSG : 0);
     case QNTB_REG_DEV_STATUS:   return s->dev_status;
     case QNTB_REG_LINK_CTRL:    return s->link_ctrl;
     case QNTB_REG_LINK_STATUS:  return qntb_link_status(s);
@@ -4222,6 +4523,11 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
             s->peer_drop_mask &= ~val;
             return;
         }
+        if (s->msg_count && off >= QNTB_REG_MSG_STS &&
+            off < QNTB_REG_MSG_OUT_BASE + QNTB_REG_MSG_STRIDE * QNTB_MSG_REGS) {
+            qntb_msg_write(s, off, val);
+            return;
+        }
     }
 
     switch (off) {
@@ -4256,7 +4562,7 @@ static void qntb_reg_write(QntbState *s, uint32_t off, uint32_t val)
     case QNTB_REG_EVENT_MASK: {
         uint32_t before = s->event_status & ~s->event_mask;
 
-        s->event_mask = val & QNTB_EVT_ALL;
+        s->event_mask = val & qntb_evt_all(s);
         if ((s->event_status & ~s->event_mask) & ~before) {
             qntb_trigger(s, QNTB_VEC_EVENT);
         }
@@ -4705,6 +5011,7 @@ static bool qntb_check_config(QntbState *s, Error **errp)
         if (!qntb_check_fabric(s, errp)) {
             return false;
         }
+        s->msg_count = s->msg ? QNTB_MSG_REGS : 0;
     } else if (s->port != UINT32_MAX || s->ports || s->fabric_id) {
         error_setg(errp, "qntb: 'port', 'ports' and 'fabric-id' need 'fabric'");
         return false;
@@ -5085,6 +5392,8 @@ static const Property qntb_properties[] = {
     DEFINE_PROP_UINT32("dma-channels", QntbState, dma_channels, 4),
     DEFINE_PROP_BOOL("msi-fwd", QntbState, msi_fwd, true),
     DEFINE_PROP_BOOL("fast-mw", QntbState, fast_mw, false),
+    /* fabric mode: message registers (two-node mode has none) */
+    DEFINE_PROP_BOOL("msg", QntbState, msg, true),
     DEFINE_PROP_UINT32("link-dwell-ms", QntbState, link_dwell_ms,
                        QNTB_LINK_DWELL_MS),
     DEFINE_PROP_UINT32("event-lag-ms", QntbState, event_lag_ms, 0),

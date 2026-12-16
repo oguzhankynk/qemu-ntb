@@ -77,6 +77,20 @@
 #define QNTB_REG_PEER_DROP_MASK 0x824   /* W1C: per-peer PEER_DROP */
 #define QNTB_REG_OUT_MW_COUNT   0x830   /* outbound windows K = 2 (PORTS - 1) */
 #define QNTB_REG_IN_MW_PER_PEER 0x834   /* inbound window slots per peer: K */
+/*
+ * Message registers (QNTB_FEAT_MSG): MSG_COUNT inbound and as many outbound
+ * ones. Writing MSG_OUT[k].DATA sends DATA to inbound register k of peer
+ * MSG_OUT[k].DST. MSG_STS: bit k = inbound register k is full, bit 16 + k =
+ * a message from outbound register k was not delivered (both W1C; clearing
+ * bit k empties inbound register k). MSG_MASK: 1 = that status bit raises
+ * no QNTB_EVT_MSG.
+ */
+#define QNTB_REG_MSG_COUNT      0x840   /* QNTB_MSG_REGS, 0 if msg=off */
+#define QNTB_REG_MSG_STS        0x844
+#define QNTB_REG_MSG_MASK       0x848   /* reset QNTB_MSG_MASK_RESET */
+#define QNTB_REG_MSG_IN_BASE    0x850   /* MSG_IN[k] */
+#define QNTB_REG_MSG_OUT_BASE   0x870   /* MSG_OUT[k] */
+#define QNTB_REG_MSG_STRIDE     0x8
 #define QNTB_REG_PEER_BASE      0x900   /* PEER[i] */
 #define QNTB_REG_PEER_STRIDE    0x10
 #define QNTB_REG_OUT_MW_BASE    0xA00   /* OUT_MW[o] */
@@ -113,10 +127,22 @@
 #define QNTB_OUT_MW_TARGET_PIDX 0xFFu   /* the peer it reaches */
 #define QNTB_OUT_MW_TARGET_WIN_SHIFT 8  /* the slot window there (= o) */
 
+/* MSG_IN[k] block, at QNTB_REG_MSG_IN_BASE + k * QNTB_REG_MSG_STRIDE */
+#define QNTB_MSG_IN_DATA        0x00
+#define QNTB_MSG_IN_SRC         0x04    /* pidx of the sender, ~0: none yet */
+/* MSG_OUT[k] block, at QNTB_REG_MSG_OUT_BASE + k * QNTB_REG_MSG_STRIDE */
+#define QNTB_MSG_OUT_DST        0x00    /* pidx to send to */
+#define QNTB_MSG_OUT_DATA       0x04    /* a write sends it */
+
+#define QNTB_MSG_REGS           4
+#define QNTB_MSG_STS_OUT_SHIFT  16
+#define QNTB_MSG_MASK_RESET     0x000F000Fu
+
 /* PEER_CFG */
 #define QNTB_PEER_CFG_MW        (1u << 0)
 #define QNTB_PEER_CFG_SPADS     (1u << 1)
 #define QNTB_PEER_CFG_DOORBELLS (1u << 2)
+#define QNTB_PEER_CFG_MSG       (1u << 3)
 
 /* DMA block (offset from QNTB_REG_DMA_BASE + c * QNTB_REG_DMA_STRIDE) */
 #define QNTB_DMA_RING_BASE      0x00    /* LO, HI */
@@ -131,7 +157,7 @@
 #define QNTB_FEAT_SPAD          (1u << 0)
 #define QNTB_FEAT_PEER_SPAD_READ (1u << 1)
 #define QNTB_FEAT_DMA           (1u << 2)
-#define QNTB_FEAT_MSG           (1u << 3)
+#define QNTB_FEAT_MSG           (1u << 3)   /* message registers (fabric) */
 #define QNTB_FEAT_MSI_FWD       (1u << 4)
 #define QNTB_FEAT_FABRIC        (1u << 5)   /* multi-port, VERSION 0.4 */
 
@@ -161,6 +187,8 @@
 #define QNTB_EVT_DMA_DONE       (1u << 2)
 #define QNTB_EVT_DMA_ERR        (1u << 3)
 #define QNTB_EVT_ALL            0xFu
+#define QNTB_EVT_MSG            (1u << 4)   /* fabric mode only */
+#define QNTB_EVT_ALL_FABRIC     0x1Fu
 
 /* XLAT_CTRL / XLAT_STATUS */
 #define QNTB_XLAT_ENABLE        (1u << 0)

@@ -35,6 +35,8 @@ struct hdr { uint32_t type; uint32_t len; };
 | 11 | `PING` | — | — |
 | 12 | `GRANT` | mw, pad, size (u64), off (u64); a file descriptor | — |
 | 13 | `REVOKE` | mw | — |
+| 14 | `MSG_WR` | accept, idx, data (fabric mode only) | `MSG_ACK` |
+| 15 | `MSG_ACK` | idx, status (fabric mode only) | — |
 
 Fields are `uint32_t` unless marked. Unknown types are ignored. A payload
 larger than 64 KiB + 64 bytes ends the connection.
@@ -123,8 +125,11 @@ struct hello_v3 {
     uint32_t port;          /* the sender's port */
     uint32_t ports;         /* ports in the fabric */
     uint64_t fabric_id;
+    uint32_t msgs;          /* message registers: 4, or 0 (msg=off) */
 };
 ```
+
+A `HELLO` without `msgs` (an older build) counts as `msgs = 0`.
 
 An accepted connection is unbound until its first `HELLO`; it is closed if
 none comes within 5 s. The `HELLO` is refused (the connection is closed)
@@ -132,7 +137,26 @@ if `fabric_id` or `ports` differ, if `port` is the receiver's own or not
 below `ports`, or if the direction is wrong (an accepting end must see a
 higher port). A valid `HELLO` binds the connection to that port, replacing
 a connection to it that is still open. A configuration difference keeps the
-connection and the link to that port down, as in version 2.
+connection and the link to that port down, as in version 2; `msgs` is
+part of the configuration.
+
+### Message registers
+
+Writing `MSG_OUT[k].DATA` sends `MSG_WR` (k, the data, and the acceptance
+number of the target, as for `SPAD_WR`) on the connection to the port that
+`MSG_OUT[k].DST` names. It is a posted operation: it reaches the target
+after everything sent to it before (SPEC §13). The target refuses it
+(status 2) if the acceptance check fails (as for the operations on the
+peer) or if it has no register k; it answers status 1 if inbound register
+k still holds a message (its `MSG_STS` bit k is set); otherwise it stores
+the data, records the sender in `MSG_IN[k].SRC`, sets `MSG_STS` bit k
+and answers status 0. It answers every `MSG_WR` with `MSG_ACK`, in stream
+order. The sender applies `MSG_ACK` in stream order too, so the answer to
+a later `SYNC` comes after it: a BAR0 read after the write sees
+`MSG_STS` bit 16 + k set if the message was not delivered (status 1 or 2,
+or the session ended before the `MSG_ACK`). A sender that is not
+connected, or whose link to that port is down, does not send and sets
+that bit at once.
 
 ### Barrier
 
@@ -141,10 +165,11 @@ connections that carried a message since their last answered `SYNC` that a
 barrier has to cover: every message but `PING`, `RESP`, `SYNC`, `HELLO`,
 `HELLO_ACK`, the first `STATE` of a session (sent when the peer becomes
 present) and a `STATE` whose `enable` and acceptance number are those of the
-last one (only `held` changed), and `GRANT`. Those are not caused by a
-guest write on that session (a `GRANT` only offers a faster path to what
-the peer may reach anyway). A `STATE` that changes `enable` or the
-acceptance number later counts, and so does `REVOKE`.
+last one (only `held` changed), `GRANT` and `MSG_ACK`. Those are not
+caused by a guest write on that session (a `GRANT` only offers a faster
+path to what the peer may reach anyway; a `MSG_ACK` answers the peer). A
+`STATE` that changes `enable` or the acceptance number later counts, and
+so do `REVOKE` and `MSG_WR`.
 
 A port that misses a call deadline (`call-timeout-ms`) is not bound again
 for a while: 1 s, doubled on every further miss up to 30 s, and reset once
