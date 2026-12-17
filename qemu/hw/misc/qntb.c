@@ -328,6 +328,7 @@ typedef struct QntbWaiter {
     uint32_t id;
     uint32_t conn;          /* connection the request went out on */
     bool done;
+    bool answered;          /* done by a RESP, not by the connection's end */
     uint32_t code;
     void *buf;
     uint32_t len;
@@ -367,7 +368,7 @@ typedef struct {
     QntbDesc cur;           /* read once from the ring (SPEC §9.4) */
     uint32_t done;          /* bytes of cur already copied */
     bool inflight;          /* the dma thread works on a chunk unlocked */
-    QntbPeer *inflight_peer;    /* that chunk waits for this peer, or NULL */
+    QntbConn *inflight_conn;    /* that chunk's call is on this one, or NULL */
     uint32_t inflight_gen;  /* gen when that chunk started */
     uint32_t gen;           /* bumped on stop, reset, error: abandon it */
 } QntbDmaChan;
@@ -459,6 +460,7 @@ struct QntbConn {
     unsigned q_items;
     /* handshake, under s->lock */
     bool got_hello, got_ack;
+    bool charged;               /* a missed deadline on it was damped */
     bool hello_rx;              /* fabric: a HELLO was read (rx thread only) */
     int rx_fds[QNTB_MAX_RX_FDS];    /* received fds, rx thread only */
     unsigned n_rx_fds;
@@ -490,18 +492,20 @@ struct QntbPeer {
     bool peer_fast;             /* the peer maps what we grant */
     bool refuse_logged;         /* fabric: an identity refusal was logged */
     /*
-     * A call to the peer failed (no answer): its link is down until a new
-     * session is bound, even if its connection has not ended yet.
+     * A call to the peer failed (no answer, or it could not be sent): its
+     * link is down until a new session is bound, even if its connection has
+     * not ended yet.
      */
     bool call_failed;
     /*
      * Damping (under lock): after a call missed its deadline, the peer is
      * not bound again before rebind_ms (qntb_now_ms). rebind_wait is the
-     * last such wait, doubled on every miss up to QNTB_REBIND_MAX_MS and
-     * reset (atomic) once the peer answers a call in time.
+     * last such wait, doubled on every connection that misses a deadline
+     * up to QNTB_REBIND_MAX_MS, and reset once the peer answers a call in
+     * time (qntb_call_answered).
      */
     int64_t rebind_ms;
-    uint32_t rebind_wait;
+    uint32_t rebind_wait;       /* atomic reads without the lock */
     bool bad_slot_logged;       /* a window access to a dead slot was logged */
     /* state-lag-ms: peer enable states not applied yet */
     struct { bool enable; int64_t due; } sq[64];
@@ -573,7 +577,7 @@ struct QntbState {
     bool msi_fwd;
     bool fast_mw;
     bool msg;                   /* fabric: message registers (msg=on) */
-    uint32_t call_timeout_ms;   /* deadline of calls under the BQL, 0: none */
+    uint32_t call_timeout_ms;   /* deadline of every call, 0: none */
     uint32_t posted_mask;       /* pidx bits: a posted message went out */
 
     bool fabric;                /* fabric mode: fabric= is set */
@@ -1075,6 +1079,7 @@ static bool qntb_conn_current(QntbConn *c);
 static void qntb_update_link(QntbPeer *p);
 static void qntb_peer_dropped(QntbPeer *p);
 static void qntb_msg_peer_down(QntbPeer *p);
+static void qntb_msg_peer_lost(QntbPeer *p);
 
 /*
  * Drop connection @c, unless it has ended already: its rx thread sees EOF
@@ -1433,35 +1438,84 @@ static const char *qntb_msg_name(uint32_t type)
 }
 
 /*
- * A call on connection @c got no answer (@late: past its deadline, not
- * just silence). Under s->lock, before the connection is dropped: the
- * peer's link goes down at once and PEER_DROP is set, so a read that
- * returns all ones never sees UP = 1 for it. After a missed deadline the
- * peer is not bound again for a while (damping): a peer that is alive but
- * never answers would otherwise reconnect at once and cost a deadline
- * again and again.
+ * Under lock: the session with @p is over, though its DISCONNECTED has not
+ * been applied yet: the link goes down and the unanswered messages count as
+ * not delivered. Nothing comes up again before a new session is bound.
  */
-static void qntb_call_failed(QntbState *s, QntbConn *c, bool late)
+static void qntb_session_over(QntbPeer *p)
 {
-    QntbPeer *p = qatomic_read(&c->peer);
+    p->call_failed = true;
+    qntb_msg_peer_lost(p);
+    qntb_update_link(p);
+}
 
-    if (!p) {
+/*
+ * Under lock: a call to @p on connection @c failed: no answer (@late: past
+ * its deadline, not just silence), or it could not be sent (@c may be NULL
+ * then: there was no connection). Before the connection is dropped, the
+ * peer's link goes down, PEER_DROP is set and its unanswered messages fail,
+ * so the BAR0 read that made the call never returns all ones with UP = 1,
+ * nor a MSG_STS that still says "delivered". Not if a newer session with the
+ * peer is current: that one did not fail.
+ *
+ * After a missed deadline the peer is not bound again for a while
+ * (damping): a peer that is alive but never answers would otherwise
+ * reconnect at once and cost a deadline again and again. Each connection
+ * counts once, however many calls miss their deadline on it, and only while
+ * its session is the last one.
+ */
+static void qntb_call_failed(QntbPeer *p, QntbConn *c, bool late)
+{
+    QntbState *s = p->s;
+    bool newer;
+
+    qemu_mutex_lock(&s->tx_lock);
+    newer = p->conn && p->conn != c && p->conn->num == p->conn_num;
+    qemu_mutex_unlock(&s->tx_lock);
+    if (newer) {
         return;
     }
-    qemu_mutex_lock(&s->lock);
-    if (qntb_conn_current(c)) {
-        p->call_failed = true;
-        qntb_peer_dropped(p);
-        qntb_update_link(p);
-    }
-    if (late) {
-        uint32_t wait = qatomic_read(&p->rebind_wait);
+    qntb_peer_dropped(p);
+    qntb_session_over(p);
+    if (late && c && qntb_conn_current(c) && !c->charged) {
+        uint32_t wait = p->rebind_wait;
 
         wait = wait ? MIN(2 * wait, QNTB_REBIND_MAX_MS) : QNTB_REBIND_MS;
         qatomic_set(&p->rebind_wait, wait);
         p->rebind_ms = qntb_now_ms() + wait;
+        c->charged = true;
+    }
+}
+
+/*
+ * The peer answered a call on connection @c in time: its damping starts
+ * over. Only a RESP gets here, not a call that ended with its connection,
+ * and an answer that comes after another call on @c missed its deadline
+ * does not count.
+ */
+static void qntb_call_answered(QntbPeer *p, QntbConn *c)
+{
+    QntbState *s = p->s;
+
+    if (!qatomic_read(&p->rebind_wait)) {
+        return;
+    }
+    qemu_mutex_lock(&s->lock);
+    if (qntb_conn_current(c) && !c->charged) {
+        qatomic_set(&p->rebind_wait, 0);
     }
     qemu_mutex_unlock(&s->lock);
+}
+
+/* Damping: ms until @p may be bound again, 0 or less: now. */
+static int64_t qntb_rebind_left(QntbPeer *p)
+{
+    int64_t left;
+
+    qemu_mutex_lock(&p->s->lock);
+    left = p->rebind_ms - qntb_now_ms();
+    qemu_mutex_unlock(&p->s->lock);
+    return left;
 }
 
 /* Codes a peer may report; anything else counts as "link down". */
@@ -1472,11 +1526,11 @@ static uint32_t qntb_peer_code(uint32_t code)
 }
 
 /*
- * Request/reply on connection @c (NULL: none, the call fails at once).
+ * Request/reply to @p on connection @c (NULL: none, the call fails at once).
  * @req starts with a QntbCall whose id is filled in here. Must not be
- * called with s->lock held. Returns false if there was no answer; otherwise
- * the reply data is in @out (exactly @olen bytes) and the peer's code in
- * *code.
+ * called with s->lock held. Returns false if there was no answer (*code is
+ * then QNTB_DMA_ERR_LINK and @out unchanged); otherwise the reply data is in
+ * @out (exactly @olen bytes) and the peer's code in *code.
  *
  * The timeout runs from the connection's last sign of life, not from the
  * call: a peer that is busy working through earlier messages is not "lost".
@@ -1492,11 +1546,12 @@ static uint32_t qntb_peer_code(uint32_t code)
  * connection is dropped as above. Calls are made one after the other, so
  * a BAR access that needs k stalled peers can take k times the deadline.
  */
-static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
+static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
                            void *req, size_t rlen, const void *data,
                            size_t dlen, void *out, uint32_t olen,
                            uint32_t *code)
 {
+    QntbState *s = p->s;
     QntbWaiter w = { .buf = out, .len = olen };
     int64_t start = qntb_now_ms();
     int64_t deadline = s->call_timeout_ms ? start + s->call_timeout_ms
@@ -1541,9 +1596,14 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
     QLIST_REMOVE(&w, next);
     qemu_mutex_unlock(&s->resp_lock);
 
+    if (w.answered) {
+        qntb_call_answered(p, c);
+        *code = w.code;
+        return true;
+    }
+    *code = QNTB_DMA_ERR_LINK;
     if (!w.done) {
-        QntbPeer *p = qatomic_read(&c->peer);
-        g_autofree char *who = s->fabric && p ?
+        g_autofree char *who = s->fabric ?
             g_strdup_printf(" port %u", p->port) : NULL;
 
         /* SPEC Annex A: a peer that does not answer counts as lost. */
@@ -1556,18 +1616,17 @@ static bool qntb_call_conn(QntbState *s, QntbConn *c, uint32_t type,
                      "(%s), dropping the link", who ?: "",
                      QNTB_CALL_TIMEOUT_MS, qntb_msg_name(type));
         }
-        qntb_call_failed(s, c, late);
+    }
+    if (!w.done || !w.conn) {
+        /* no answer, or not sent; else its DISCONNECTED was applied */
+        qemu_mutex_lock(&s->lock);
+        qntb_call_failed(p, c, late);
+        qemu_mutex_unlock(&s->lock);
+    }
+    if (!w.done) {
         qntb_conn_drop(c);
-        *code = QNTB_DMA_ERR_LINK;
-        return false;
     }
-    /* answered in time: the damping of this peer starts over */
-    if (c && qatomic_read(&c->peer) &&
-        qatomic_read(&c->peer->rebind_wait)) {
-        qatomic_set(&c->peer->rebind_wait, 0);
-    }
-    *code = w.code;
-    return true;
+    return false;
 }
 
 /* qntb_call_conn() on the peer's current connection. */
@@ -1582,12 +1641,12 @@ static bool qntb_call(QntbPeer *p, uint32_t type, void *req, size_t rlen,
     qemu_mutex_lock(&s->tx_lock);
     c = p->conn ? qntb_conn_ref(p->conn) : NULL;
     qemu_mutex_unlock(&s->tx_lock);
-    ok = qntb_call_conn(s, c, type, req, rlen, data, dlen, out, olen, code);
+    ok = qntb_call_conn(p, c, type, req, rlen, data, dlen, out, olen, code);
     qntb_conn_put(c);
     return ok;
 }
 
-/* Fail the calls made on connection @conn (0: all of them). */
+/* End the calls made on connection @conn (0: all of them), unanswered. */
 static void qntb_fail_waiters(QntbState *s, uint32_t conn)
 {
     QntbWaiter *w;
@@ -1613,8 +1672,10 @@ static void qntb_fail_waiters(QntbState *s, uint32_t conn)
  */
 static void qntb_sync_mask(QntbState *s, uint32_t mask)
 {
+    QntbPeer *ps[QNTB_MAX_PEERS];
     QntbConn *cs[QNTB_MAX_PEERS];
     uint64_t seq[QNTB_MAX_PEERS];
+    uint32_t gone = 0;
     unsigned n = 0;
     QntbCall call;
     uint32_t code;
@@ -1632,16 +1693,37 @@ static void qntb_sync_mask(QntbState *s, uint32_t mask)
     for (unsigned i = 0; i < s->n_peers; i++) {
         QntbConn *c = s->peers[i].conn;
 
-        if ((mask & (1u << i)) && c && !c->closed && c->tx_seq != c->sync_seq) {
+        if (!(mask & (1u << i))) {
+            continue;
+        }
+        if (!c) {
+            gone |= 1u << i;
+        } else if (c->tx_seq != c->sync_seq) {
+            ps[n] = &s->peers[i];
             cs[n] = qntb_conn_ref(c);
             seq[n++] = c->tx_seq;
         }
     }
     qemu_mutex_unlock(&s->tx_lock);
+    if (gone) {
+        /*
+         * No connection, so no SYNC. If the link is still up, the session
+         * has ended and only its DISCONNECTED waits to be applied: what
+         * was sent last may be lost, so the read must not see UP = 1 or an
+         * unanswered message as delivered.
+         */
+        qemu_mutex_lock(&s->lock);
+        for (unsigned i = 0; i < s->n_peers; i++) {
+            if ((gone & (1u << i)) && s->peers[i].up &&
+                !qntb_connected(&s->peers[i])) {
+                qntb_session_over(&s->peers[i]);
+            }
+        }
+        qemu_mutex_unlock(&s->lock);
+    }
     /* one after the other: each wait is bounded by its own connection */
     for (unsigned i = 0; i < n; i++) {
-        /* a call failed by qntb_fail_waiters "returns" with code LINK */
-        if (qntb_call_conn(s, cs[i], QNTB_MSG_SYNC, &call, sizeof(call),
+        if (qntb_call_conn(ps[i], cs[i], QNTB_MSG_SYNC, &call, sizeof(call),
                            NULL, 0, NULL, 0, &code) && code == QNTB_OK) {
             qemu_mutex_lock(&s->tx_lock);
             if (seq[i] > cs[i]->sync_seq) {
@@ -3042,6 +3124,7 @@ static void qntb_on_resp(QntbState *s, const QntbMsg *m)
             uint32_t n = m->len - sizeof(r);
 
             w->code = qntb_peer_code(r.code);
+            w->answered = true;
             if (w->buf) {
                 memset(w->buf, 0xff, w->len);
                 if (n >= w->len) {
@@ -3628,15 +3711,9 @@ static void qntb_conn_run(QntbConn *c)
 /* Damping: wait until peer @p may be bound again (qntb_call_failed). */
 static void qntb_rebind_wait(QntbState *s, QntbPeer *p)
 {
-    for (;;) {
-        int64_t left;
+    int64_t left;
 
-        qemu_mutex_lock(&s->lock);
-        left = p->rebind_ms - qntb_now_ms();
-        qemu_mutex_unlock(&s->lock);
-        if (left <= 0 || qatomic_read(&s->stopping)) {
-            return;
-        }
+    while (!qatomic_read(&s->stopping) && (left = qntb_rebind_left(p)) > 0) {
         g_usleep(MIN(left, 100) * 1000);
     }
 }
@@ -3843,6 +3920,7 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
     uint64_t src, dst, moff = 0;
     bool src_mw, dst_mw, fast = false;
     QntbFastMw *fm = NULL;
+    QntbConn *conn = NULL;
 
     if (!qntb_bme(s)) {
         c->busy = false;        /* SPEC §2: no status, TAIL stays */
@@ -3907,7 +3985,13 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
     }
     c->inflight = true;
     c->inflight_gen = gen;
-    c->inflight_peer = fast ? NULL : p;     /* only calls wait for the peer */
+    if (p && !fast) {
+        /* the call goes out on this connection, and qntb_dma_wait drops it */
+        qemu_mutex_lock(&s->tx_lock);
+        conn = p->conn ? qntb_conn_ref(p->conn) : NULL;
+        qemu_mutex_unlock(&s->tx_lock);
+    }
+    c->inflight_conn = conn;
     qemu_mutex_unlock(&s->lock);
 
     if (fast) {
@@ -3928,8 +4012,8 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
         QntbMwOp op = { .accept = tag, .mw = d->src_mw, .len = chunk,
                         .off = src };
 
-        qntb_call(p, QNTB_MSG_MW_RD, &op, sizeof(op), NULL, 0, s->dma_buf,
-                  chunk, &code);
+        qntb_call_conn(p, conn, QNTB_MSG_MW_RD, &op, sizeof(op), NULL, 0,
+                       s->dma_buf, chunk, &code);
     } else if (!qntb_ram_rw(s, src, s->dma_buf, chunk, false)) {
         code = QNTB_DMA_ERR_LOCAL;
     }
@@ -3939,8 +4023,8 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
                             .off = dst };
 
             /* acked: the data is in peer memory before status is written */
-            qntb_call(p, QNTB_MSG_MW_WR, &op, sizeof(op), s->dma_buf, chunk,
-                      NULL, 0, &code);
+            qntb_call_conn(p, conn, QNTB_MSG_MW_WR, &op, sizeof(op),
+                           s->dma_buf, chunk, NULL, 0, &code);
         } else if (!qntb_ram_rw(s, dst, s->dma_buf, chunk, true)) {
             code = QNTB_DMA_ERR_LOCAL;
         }
@@ -3948,7 +4032,8 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
 
     qemu_mutex_lock(&s->lock);
     c->inflight = false;
-    c->inflight_peer = NULL;
+    c->inflight_conn = NULL;
+    qntb_conn_put(conn);
     qemu_cond_broadcast(&s->dma_cond);
     if (c->gen != gen || !c->enabled) {
         return;                 /* stopped or reset meanwhile: abandon */
@@ -4015,8 +4100,9 @@ static void *qntb_dma_thread(void *opaque)
  * Under lock, with the BQL held: wait until the chunk channel @c has in
  * flight is over (@any) or, if not @any, until no chunk of a stopped
  * channel is moving. The chunk's call ends at its deadline; as a safety
- * net the wait itself is bounded by call-timeout-ms too, and then drops
- * the connection to the peer the chunk waits for (the call fails at once).
+ * net the wait itself is bounded by call-timeout-ms too, and then handles
+ * the connection the chunk's call is on as one that missed its deadline
+ * (the call fails at once).
  * With call-timeout-ms 0 (the two-node default) the wait has no bound.
  */
 static void qntb_dma_wait(QntbState *s, QntbDmaChan *c, bool any)
@@ -4034,18 +4120,15 @@ static void qntb_dma_wait(QntbState *s, QntbDmaChan *c, bool any)
             continue;
         }
         if (left <= 0 && !dropped) {
-            QntbPeer *p = c->inflight_peer;
+            QntbConn *conn = c->inflight_conn;  /* valid while in flight */
 
             dropped = true;
-            if (p) {
+            if (conn) {
                 qntb_log(s, QNTB_LOG_ERROR, "qntb: a DMA chunk to the peer "
                          "did not end within call-timeout-ms (%u ms), "
                          "dropping the link", s->call_timeout_ms);
-                qemu_mutex_lock(&s->tx_lock);
-                if (p->conn) {
-                    qntb_conn_drop_locked(p->conn);
-                }
-                qemu_mutex_unlock(&s->tx_lock);
+                qntb_call_failed(conn->peer, conn, true);
+                qntb_conn_drop(conn);
             }
         }
         qemu_cond_timedwait(&s->dma_cond, &s->lock, left > 0 ? left : 100);
