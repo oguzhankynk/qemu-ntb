@@ -104,6 +104,7 @@
 #include "system/system.h"
 #include "qemu/memfd.h"
 #include "qom/object.h"
+#include "crypto/random.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>
@@ -200,9 +201,10 @@ typedef struct QEMU_PACKED {
     uint32_t ports;
     uint64_t fabric_id;
     uint32_t msgs;              /* message registers (MSG_COUNT) */
+    uint64_t instance;          /* random, new for every device created */
 } QntbHelloV3;
 
-/* the shortest HELLO v3 we take: without msgs, which then counts as 0 */
+/* the shortest HELLO v3 we take: missing fields count as 0 */
 #define QNTB_HELLO_V3_MIN_LEN offsetof(QntbHelloV3, msgs)
 
 typedef struct QEMU_PACKED {
@@ -461,6 +463,7 @@ struct QntbConn {
     /* handshake, under s->lock */
     bool got_hello, got_ack;
     bool charged;               /* a missed deadline on it was damped */
+    bool hello_sent;            /* our HELLO went out (apply thread only) */
     bool hello_rx;              /* fabric: a HELLO was read (rx thread only) */
     int rx_fds[QNTB_MAX_RX_FDS];    /* received fds, rx thread only */
     unsigned n_rx_fds;
@@ -502,10 +505,12 @@ struct QntbPeer {
      * not bound again before rebind_ms (qntb_now_ms). rebind_wait is the
      * last such wait, doubled on every connection that misses a deadline
      * up to QNTB_REBIND_MAX_MS, and reset once the peer answers a call in
-     * time (qntb_call_answered).
+     * time (qntb_call_answered). Fabric mode: both belong to the device
+     * instance that said HELLO last; another instance starts afresh.
      */
     int64_t rebind_ms;
     uint32_t rebind_wait;       /* atomic reads without the lock */
+    uint64_t instance;          /* of the last HELLO v3 bound, 0: unknown */
     bool bad_slot_logged;       /* a window access to a dead slot was logged */
     /* state-lag-ms: peer enable states not applied yet */
     struct { bool enable; int64_t due; } sq[64];
@@ -583,6 +588,7 @@ struct QntbState {
     bool fabric;                /* fabric mode: fabric= is set */
     char *fab_sock;             /* fabric: <dir>/port<p>.sock */
     int lock_fd;                /* fabric: holds the flock on port<p>.lock */
+    uint64_t instance;          /* fabric: HELLO v3 instance, never 0 */
 
     MemoryRegion bar0;
     MemoryRegion bar1;
@@ -1419,8 +1425,10 @@ static void qntb_send_hello(QntbConn *c)
         .ports = s->ports,
         .fabric_id = s->fabric_id,
         .msgs = s->msg_count,
+        .instance = s->instance,
     };
 
+    c->hello_sent = true;
     qntb_conn_send(c, QNTB_MSG_HELLO | QNTB_TX_NO_BARRIER, &h,
                    s->fabric ? sizeof(h) : sizeof(h.h), NULL, 0);
 }
@@ -3010,6 +3018,15 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
                     "lower port)" : "made to another port");
         return;
     }
+    if (h.instance && h.instance != p->instance) {
+        /* restarted or replaced: the damping was not for this one */
+        if (qntb_now_ms() < p->rebind_ms) {
+            qntb_log(s, QNTB_LOG_INFO, "qntb: port %u: port %u is a new "
+                     "instance, taken back at once", s->port, h.port);
+        }
+        p->rebind_ms = 0;
+        qatomic_set(&p->rebind_wait, 0);
+    }
     if (qntb_now_ms() < p->rebind_ms) {
         /* damping: it missed a call deadline (qntb_call_failed) */
         qntb_refuse(c, p, "port %u missed a call deadline, taken back in "
@@ -3048,6 +3065,10 @@ static void qntb_on_hello_v3(QntbConn *c, const QntbMsg *m)
     qntb_log(s, QNTB_LOG_INFO, "qntb: port %u: port %u connected%s", s->port,
              p->port, old ? ", replacing its old connection" : "");
     qntb_peer_bind(p, c);
+    p->instance = h.instance;
+    if (!c->hello_sent) {
+        qntb_send_hello(c);             /* held back: see qntb_apply */
+    }
     qntb_hello_check(c, &h.h, h.msgs);
 }
 
@@ -3156,7 +3177,15 @@ static void qntb_apply(QntbState *s, QntbMsg *m)
     if (s->fabric && !p) {
         /* not bound yet: only the handshake counts */
         if (m->type == QNTB_EV_CONNECTED) {
-            qntb_send_hello(c);
+            /*
+             * A connection to a port that is being damped only asks which
+             * instance is there now. Our HELLO would bind it at the peer,
+             * so it waits until we take the peer's (qntb_on_hello_v3).
+             */
+            if (c->want_port < 0 || qntb_now_ms() >=
+                qntb_peer_of_port(s, c->want_port)->rebind_ms) {
+                qntb_send_hello(c);
+            }
         } else if (m->type == QNTB_MSG_HELLO) {
             qntb_on_hello_v3(c, m);
         }
@@ -3753,9 +3782,13 @@ static void qntb_link_two_node(QntbState *s)
  * us refused it, or it ended early), wait QNTB_REFUSED_MS before the next
  * try. That is decided once the apply thread has handled the connection's
  * DISCONNECTED, after every message read before it, its HELLO included.
+ * While the peer is damped, the same goes on, so that a peer that was
+ * restarted is noticed (qntb_on_hello_v3 refuses the old instance); the
+ * last wait then ends with the damping.
  */
 static void qntb_link_connect(QntbState *s, int port)
 {
+    QntbPeer *p = qntb_peer_of_port(s, port);
     g_autofree char *path = g_strdup_printf("%s/port%d.sock", s->fabric_dir,
                                             port);
 
@@ -3763,8 +3796,8 @@ static void qntb_link_connect(QntbState *s, int port)
         int fd;
         QntbConn *c;
         bool done;
+        int64_t left;
 
-        qntb_rebind_wait(s, qntb_peer_of_port(s, port));
         fd = qntb_connect(s, path);
         if (fd < 0) {
             continue;
@@ -3782,9 +3815,11 @@ static void qntb_link_connect(QntbState *s, int port)
         done = qatomic_read(&c->bound) && c->got_ack;
         qemu_mutex_unlock(&s->lock);
         qntb_conn_put(c);
-        for (int t = 0; !done && t < QNTB_REFUSED_MS / 100 &&
-             !qatomic_read(&s->stopping); t++) {
-            g_usleep(100 * 1000);
+        left = qntb_rebind_left(p);
+        left = done ? 0 : left > 0 ? MIN(left, QNTB_REFUSED_MS)
+                                   : QNTB_REFUSED_MS;
+        for (; left > 0 && !qatomic_read(&s->stopping); left -= 100) {
+            g_usleep(MIN(left, 100) * 1000);
         }
     }
 }
@@ -5303,6 +5338,13 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     }
     if (s->fabric) {
         pci_config_set_device_id(pd->config, QNTB_PCI_DEVICE_ID_FABRIC);
+        /* not qemu_guest_getrandom(): -seed would make it repeat */
+        while (!s->instance) {
+            if (qcrypto_random_bytes(&s->instance, sizeof(s->instance),
+                                     errp) < 0) {
+                return;
+            }
+        }
     }
     s->nvec = 1 + s->db_vectors + qntb_n_spare(s);
     pci_config_set_interrupt_pin(pd->config, 0);
