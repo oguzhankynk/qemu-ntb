@@ -1718,16 +1718,18 @@ static void qntb_sync_mask(QntbState *s, uint32_t mask)
     qemu_mutex_unlock(&s->tx_lock);
     if (gone) {
         /*
-         * No connection, so no SYNC. If the link is still up, the session
-         * has ended and only its DISCONNECTED waits to be applied: what
-         * was sent last may be lost, so the read must not see UP = 1 or an
-         * unanswered message as delivered.
+         * No connection, so no SYNC. The session has ended, though its
+         * DISCONNECTED may still wait to be applied: what was sent last may
+         * be lost, so the read must not see UP = 1 or an unanswered message
+         * as delivered. The link may be down already (the peer said so
+         * before it went) with messages still unanswered.
          */
         qemu_mutex_lock(&s->lock);
         for (unsigned i = 0; i < s->n_peers; i++) {
-            if ((gone & (1u << i)) && s->peers[i].up &&
-                !qntb_connected(&s->peers[i])) {
-                qntb_session_over(&s->peers[i]);
+            QntbPeer *p = &s->peers[i];
+
+            if ((gone & (1u << i)) && !p->call_failed && !qntb_connected(p)) {
+                qntb_session_over(p);
             }
         }
         qemu_mutex_unlock(&s->lock);
