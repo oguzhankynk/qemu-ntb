@@ -630,9 +630,10 @@ struct QntbState {
     bool drop_link_down;    /* never raise LINK_DOWN (a missed down) */
     /*
      * x-mute-calls (test only): while the file at this path exists, SYNC,
-     * SPAD_RD, MW_RD and acked MW_WR requests get no reply (and the MW
-     * ones are not applied); everything else, keepalives included, goes
-     * on. Shows that call-timeout-ms ends a vCPU's or a DMA chunk's wait.
+     * SPAD_RD, MW_RD, acked MW_WR and MSG_WR requests get no reply (and
+     * the MW and MSG ones are not applied); everything else, keepalives
+     * included, goes on. Shows that call-timeout-ms ends a vCPU's or a DMA
+     * chunk's wait.
      */
     char *mute_path;
     QEMUTimer *evt_lag_timer;
@@ -2400,7 +2401,7 @@ static uint32_t qntb_link_status(QntbState *s)
 
 /*
  * x-mute-calls (test only): leave the requests that expect a reply (SYNC,
- * SPAD_RD, MW_RD, an acked MW_WR) unanswered and unapplied.
+ * SPAD_RD, MW_RD, an acked MW_WR, MSG_WR) unanswered and unapplied.
  */
 static bool qntb_muted(QntbState *s)
 {
@@ -2585,7 +2586,7 @@ static void qntb_on_msg_wr(QntbPeer *p, QntbConn *c, const QntbMsg *m)
     QntbMsgAck a = { .status = QNTB_MSG_ACK_OK };
     QntbMsgWr w;
 
-    if (m->len < sizeof(w)) {
+    if (m->len < sizeof(w) || qntb_muted(s)) {
         return;
     }
     memcpy(&w, m->data, sizeof(w));
