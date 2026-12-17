@@ -192,5 +192,9 @@ them arrived, once. SPEC §13.5 promises the order of a forwarded MSI, not a
 time.
 
 **Fix.** Read the count until it changes, for up to 1 s. A lost interrupt
-still fails the test. `scripts/mkinitramfs.sh` applies the patch to the copy
+still fails the test, and so does one that was already counted twice when the
+count is read. The script does not notice one that is late by less than 1 s,
+nor a second one that comes after the read. `tests/p5-selftest.sh` checks
+both in its own MSI count: it fails if a wait takes over 300 ms, and it reads
+the count again 50 ms later. `scripts/mkinitramfs.sh` applies the patch to the copy
 of the script in the initramfs.

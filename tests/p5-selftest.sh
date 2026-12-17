@@ -40,7 +40,8 @@ fi
 IMPL=$(sed -n 's/.*qntb\.impl=\([a-z]*\).*/\1/p' /proc/cmdline)
 MSI=/sys/kernel/debug/ntb_msi_test
 modprobe ntb_msi_test 2>/dev/null
-total=0 good=0
+total=0 good=0 worst=0
+up_ms() { read -r u _ < /proc/uptime; echo $((${u%.*} * 1000 + 1${u#*.} * 10 - 1000)); }
 for pair in "$1 $2" "$2 $1"; do
     loc=${pair% *} rem=${pair#* }
     timeout 20 sh -c "echo 1 > $MSI/$loc/peer0/ready" 2>/dev/null || continue
@@ -48,6 +49,7 @@ for pair in "$1 $2" "$2 $1"; do
     i=0
     while [ $i -lt "$n" ]; do
         before=$(cat $MSI/$rem/irq${i}_occurrences)
+        t0=$(up_ms)
         echo $i > $MSI/$loc/peer0/trigger
         # posted write, asynchronous interrupt: up to 1 s for it to arrive
         # (a busy host delays it by tens of ms), then time for a second one
@@ -55,6 +57,7 @@ for pair in "$1 $2" "$2 $1"; do
         while [ $t -lt 100 ] && [ "$(cat $MSI/$rem/irq${i}_occurrences)" = "$before" ]; do
             sleep 0.01; t=$((t + 1))
         done
+        ms=$(($(up_ms) - t0)); [ $ms -gt $worst ] && worst=$ms
         sleep 0.05
         after=$(cat $MSI/$rem/irq${i}_occurrences)
         [ $((after - before)) -eq 1 ] && good=$((good + 1))
@@ -69,5 +72,11 @@ elif [ "$IMPL" = qemu ]; then
     log "FAIL MSI forwarding: $good of $total registered interrupts delivered"; FAILS=$((FAILS + 1))
 else
     log "NOTE: no MSI interrupts registered ($IMPL: MSI_FWD=0); counted as unsupported (SPEC §10.5)"
+fi
+# The waits here and in ntb_test.sh would hide an interrupt that is always
+# late. A busy host was seen to delay one by 109 ms at most.
+if [ "$total" -gt 0 ]; then
+    [ $worst -le 300 ] && log "PASS MSI forwarding: longest wait $worst ms" ||
+        { log "FAIL MSI forwarding: longest wait $worst ms, want 300 at most"; FAILS=$((FAILS + 1)); }
 fi
 log "RESULT: $FAILS failures"

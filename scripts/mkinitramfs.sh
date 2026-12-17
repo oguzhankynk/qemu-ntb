@@ -43,7 +43,8 @@ for t in modprobe rmmod insmod lsmod modinfo depmod; do ln -sf kmod "$STAGE/usr/
 # Kernel NTB selftest script
 # Two fixes (the source tree is not changed; see docs/UPSTREAM-NOTES.md):
 # the MSI test reads the interrupt count once, right after a posted trigger
-# write, so a late interrupt fails it (§6); and ntb_tool parses the peer_mw_trans address with "%llu", the selftest writes hex.
+# write, so a late interrupt fails it (§6); and ntb_tool parses the
+# peer_mw_trans address with "%llu", the selftest writes hex.
 install -d "$STAGE/usr/share/ntb"
 patch --quiet -o "$STAGE/usr/share/ntb/ntb_test.msiwait.sh" \
     "$KSRC/tools/testing/selftests/ntb/ntb_test.sh" \
