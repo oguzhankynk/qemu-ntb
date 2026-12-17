@@ -130,6 +130,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 #define QNTB_LOG_MAX        256             /* log lines queued, then dropped */
 #define QNTB_TX_NO_BARRIER  (1u << 31)      /* qntb_conn_send_locked flag */
 #define QNTB_PING_MS        500
+#define QNTB_CONNECT_MS     200             /* longest a connect() may block */
 #define QNTB_MAX_PAYLOAD    (QNTB_DMA_CHUNK + 64)
 #define QNTB_TX_LIMIT       (32 * MiB)      /* unsent bytes: peer is stuck */
 #define QNTB_RX_LIMIT       (16 * MiB)      /* unapplied bytes: stop reading */
@@ -3576,6 +3577,19 @@ static bool qntb_read_full(QntbConn *c, void *buf, size_t len)
 }
 
 
+/*
+ * connect() of UNIX socket @fd. It blocks while the listener's backlog is
+ * full (a stopped QEMU accepts nothing), and whoever joins our threads
+ * would wait for it with the BQL held: fail with EAGAIN after a while.
+ */
+static int qntb_connect_fd(int fd, const struct sockaddr_un *sa)
+{
+    struct timeval tv = { .tv_usec = QNTB_CONNECT_MS * 1000 };
+
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return connect(fd, (const struct sockaddr *)sa, sizeof(*sa));
+}
+
 /* Connect to @path, retrying every 100 ms until it works or we stop. */
 static int qntb_connect(QntbState *s, const char *path)
 {
@@ -3585,7 +3599,7 @@ static int qntb_connect(QntbState *s, const char *path)
     pstrcpy(sa.sun_path, sizeof(sa.sun_path), path);
     while (!qatomic_read(&s->stopping)) {
         fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+        if (fd >= 0 && qntb_connect_fd(fd, &sa) == 0) {
             return fd;
         }
         if (fd >= 0) {
@@ -5253,7 +5267,8 @@ static bool qntb_remove_stale_socket(const char *path, Error **errp)
     }
     pstrcpy(sa.sun_path, sizeof(sa.sun_path), path);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    live = fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0;
+    /* EAGAIN: somebody listens, but its backlog is full */
+    live = fd >= 0 && (qntb_connect_fd(fd, &sa) == 0 || errno == EAGAIN);
     if (fd >= 0) {
         close(fd);
     }
