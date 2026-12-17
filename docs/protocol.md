@@ -117,7 +117,9 @@ port and accepts the higher ones.
 ### HELLO v3
 
 On a fabric connection both ends send `HELLO` with version 3, which adds
-who the sender is to the version 2 payload:
+who the sender is to the version 2 payload. Both send it right after
+connecting, except a connecting end that damps the other port (see
+[Barrier](#barrier)): it waits for the other's `HELLO` first.
 
 ```c
 struct hello_v3 {
@@ -181,7 +183,9 @@ for a while: 1 s, doubled for every further connection that misses one, up
 to 30 s. Several calls that miss it on the same connection count once. The
 wait starts over once the port answers a call in time with a `RESP`; a call
 that ends because its connection did, or that could not be sent, does not
-reset it, nor does it count as a miss. Meanwhile the port's `HELLO` is
+reset it, nor does it count as a miss. One answer in time is enough: a port
+that answers once in every session and then stalls costs a deadline
+after every wait of 1 s. Meanwhile the port's `HELLO` is
 refused. A `HELLO` with another `instance` than the last one bound ends the
 damping at once: the port was restarted. To learn that, the connecting end
 goes on connecting (about once a second) but sends its own `HELLO` only
@@ -196,3 +200,8 @@ Each end sends `PING` every 500 ms. An end that has received nothing for
 that gets no answer in that time also closes the connection. An end whose
 request fails (no answer, or not sent) takes its link to that peer down at
 once, not only when the connection has ended.
+
+A connection attempt gives up after 200 ms if the listener's backlog is full
+(a stopped process accepts nothing), and is repeated. In two-node mode the
+connecting end also waits 100 ms after a connection that ended before its
+`HELLO` was acknowledged.

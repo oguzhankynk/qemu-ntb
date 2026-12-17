@@ -2497,7 +2497,10 @@ static uint32_t qntb_link_status(QntbState *s)
 
 /*
  * x-mute-calls (test only): leave the requests that expect a reply (SYNC,
- * SPAD_RD, MW_RD, an acked MW_WR, MSG_WR) unanswered and unapplied.
+ * SPAD_RD, MW_RD, an acked MW_WR, MSG_WR) unanswered and unapplied. The
+ * sender of an ignored MSG_WR goes on waiting for its MSG_ACK if the file is
+ * removed before a call has ended the session: its msg_pend then stays one
+ * too high until the session ends, when the register counts as failed.
  */
 static bool qntb_muted(QntbState *s)
 {
