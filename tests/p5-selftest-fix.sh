@@ -1,7 +1,8 @@
 #!/bin/sh
 # Evidence for the upstream regression and test of its fix (docs/UPSTREAM-NOTES.md):
 #  1. unmodified ntb_test.sh + the kernel's ntb_tool -> must fail in the MW test
-#  2. unmodified ntb_test.sh + the fixed ntb_tool    -> must pass completely
+#  2. ntb_test.sh, only its MSI wait fixed (§6 there), + the fixed ntb_tool
+#     -> must pass completely
 SHARE=/mnt/share
 RES=$SHARE/result-a.txt
 FAILS=0
@@ -13,6 +14,7 @@ modprobe ntb && insmod $SHARE/ntb_hw_qntb.ko || { log "FAIL modules"; FAILS=1; }
 set -- $(for d in /sys/bus/pci/devices/*; do
     [ "$(cat $d/vendor):$(cat $d/device)" = "0x1af4:0x10f0" ] && basename $d; done)
 T=/usr/share/ntb/ntb_test.orig.sh
+TW=/usr/share/ntb/ntb_test.msiwait.sh
 
 # -C: the selftest must not clean up itself. Removing ntb_tool while the
 # half-finished MW setup is still in place crashes ntb_tool's remove path (a
@@ -34,10 +36,10 @@ rmmod ntb_hw_qntb && insmod $SHARE/ntb_hw_qntb.ko
 TOOL=$(modinfo -n ntb_tool)
 cp $SHARE/ntb_tool-fixed.ko "$TOOL"
 log "ntb_tool replaced: $TOOL"
-bash $T -p 16 "$1" "$2" > /tmp/fixed.out 2>&1; rc=$?
+bash $TW -p 16 "$1" "$2" > /tmp/fixed.out 2>&1; rc=$?
 cp /tmp/fixed.out $SHARE/selftest-fixed.out
 if [ $rc -eq 0 ]; then
-    log "PASS with the fixed ntb_tool the unmodified selftest passes ($(grep -c Passed /tmp/fixed.out) Passed)"
+    log "PASS with the fixed ntb_tool the selftest passes ($(grep -c Passed /tmp/fixed.out) Passed)"
 else
     log "FAIL selftest with the fix: exit $rc: $(tail -n 2 /tmp/fixed.out | tr '\n' ' ')"; FAILS=$((FAILS + 1))
 fi

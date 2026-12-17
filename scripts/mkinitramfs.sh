@@ -41,13 +41,20 @@ copy_with_libs /usr/bin/kmod /usr/local/bin/kmod # modprobe -r behaviour, selfte
 for t in modprobe rmmod insmod lsmod modinfo depmod; do ln -sf kmod "$STAGE/usr/local/bin/$t"; done
 
 # Kernel NTB selftest script
-# Two-line fix (the source tree is not changed; see docs/UPSTREAM-NOTES.md):
-# ntb_tool parses the peer_mw_trans address with "%llu", the selftest writes hex.
+# Two fixes (the source tree is not changed; see docs/UPSTREAM-NOTES.md):
+# the MSI test reads the interrupt count once, right after a posted trigger
+# write, so a late interrupt fails it (§6); and ntb_tool parses the peer_mw_trans address with "%llu", the selftest writes hex.
 install -d "$STAGE/usr/share/ntb"
+patch --quiet -o "$STAGE/usr/share/ntb/ntb_test.msiwait.sh" \
+    "$KSRC/tools/testing/selftests/ntb/ntb_test.sh" \
+    "$ROOT/upstream/ntb_test-msi-wait/fix.diff" ||
+    { echo "could not apply the ntb_test.sh MSI fix" >&2; exit 1; }
+chmod 755 "$STAGE/usr/share/ntb/ntb_test.msiwait.sh"
 sed 's|write_file "\$MW_DMA_ADDR:|write_file "$((\$MW_DMA_ADDR)):|' \
-    "$KSRC/tools/testing/selftests/ntb/ntb_test.sh" > "$STAGE/usr/share/ntb/ntb_test.sh"
+    "$STAGE/usr/share/ntb/ntb_test.msiwait.sh" > "$STAGE/usr/share/ntb/ntb_test.sh"
 chmod 755 "$STAGE/usr/share/ntb/ntb_test.sh"
-# Unmodified copy, to test the ntb_tool fix (tests/p5-selftest-fix.sh)
+# Unmodified copy; with ntb_test.msiwait.sh, to test the ntb_tool fix
+# (tests/p5-selftest-fix.sh)
 install -m 755 "$KSRC/tools/testing/selftests/ntb/ntb_test.sh" "$STAGE/usr/share/ntb/ntb_test.orig.sh"
 [ "$(grep -c 'write_file "$(($MW_DMA_ADDR)):' "$STAGE/usr/share/ntb/ntb_test.sh")" = 2 ] ||
     { echo "could not apply the ntb_test.sh fix" >&2; exit 1; }

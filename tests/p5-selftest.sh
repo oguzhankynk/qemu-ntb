@@ -49,6 +49,12 @@ for pair in "$1 $2" "$2 $1"; do
     while [ $i -lt "$n" ]; do
         before=$(cat $MSI/$rem/irq${i}_occurrences)
         echo $i > $MSI/$loc/peer0/trigger
+        # posted write, asynchronous interrupt: up to 1 s for it to arrive
+        # (a busy host delays it by tens of ms), then time for a second one
+        t=0
+        while [ $t -lt 100 ] && [ "$(cat $MSI/$rem/irq${i}_occurrences)" = "$before" ]; do
+            sleep 0.01; t=$((t + 1))
+        done
         sleep 0.05
         after=$(cat $MSI/$rem/irq${i}_occurrences)
         [ $((after - before)) -eq 1 ] && good=$((good + 1))
