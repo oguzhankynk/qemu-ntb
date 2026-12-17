@@ -582,6 +582,7 @@ struct QntbState {
     bool msi_fwd;
     bool fast_mw;
     bool msg;                   /* fabric: message registers (msg=on) */
+    int32_t call_timeout_prop;  /* call-timeout-ms, -1: the mode's default */
     uint32_t call_timeout_ms;   /* deadline of every call, 0: none */
     uint32_t posted_mask;       /* pidx bits: a posted message went out */
 
@@ -2752,7 +2753,14 @@ static void qntb_msg_reset(QntbState *s)
         s->msg_out_dst[k] = 0;
         s->msg_out_data[k] = 0;
     }
-    /* MSG_ACKs still on their way are ignored */
+    /*
+     * The MSG_ACK of a message sent before the reset finds msg_pend 0 and is
+     * ignored. It can't be taken for the answer to a message sent after the
+     * reset: the reset is complete once a later BAR0 read has returned
+     * (SPEC §8), and the SYNC of that read, which a pending message always
+     * causes, is answered after the MSG_ACK. If the SYNC fails, so does the
+     * session, and MSG_ACKs of an earlier session are not applied.
+     */
     for (unsigned i = 0; i < s->n_peers; i++) {
         memset(s->peers[i].msg_pend, 0, sizeof(s->peers[i].msg_pend));
     }
@@ -5131,13 +5139,16 @@ static bool qntb_check_config(QntbState *s, Error **errp)
     if (!s->doorbells) {
         s->doorbells = s->fabric ? 64 : 32;
     }
-    if (s->call_timeout_ms == UINT32_MAX) {
+    if (s->call_timeout_prop == -1) {
         s->call_timeout_ms = s->fabric ? QNTB_CALL_DEADLINE_MS : 0;
-    } else if (s->call_timeout_ms > QNTB_CALL_DEADLINE_MAX ||
-               (s->call_timeout_ms && s->call_timeout_ms <
-                QNTB_CALL_DEADLINE_MIN)) {
+    } else if (!s->call_timeout_prop ||
+               (s->call_timeout_prop >= QNTB_CALL_DEADLINE_MIN &&
+                s->call_timeout_prop <= QNTB_CALL_DEADLINE_MAX)) {
+        s->call_timeout_ms = s->call_timeout_prop;
+    } else {
         error_setg(errp, "qntb: call-timeout-ms must be between %d and %d "
-                   "(0: none)", QNTB_CALL_DEADLINE_MIN, QNTB_CALL_DEADLINE_MAX);
+                   "(0: none, -1: the default)", QNTB_CALL_DEADLINE_MIN,
+                   QNTB_CALL_DEADLINE_MAX);
         return false;
     }
     if (s->fabric) {
@@ -5539,9 +5550,8 @@ static const Property qntb_properties[] = {
     DEFINE_PROP_UINT32("event-lag-ms", QntbState, event_lag_ms, 0),
     DEFINE_PROP_UINT32("state-lag-ms", QntbState, state_lag_ms, 0),
     DEFINE_PROP_BOOL("drop-link-down", QntbState, drop_link_down, false),
-    /* UINT32_MAX: the mode's default (fabric 2500 ms, two-node none) */
-    DEFINE_PROP_UINT32("call-timeout-ms", QntbState, call_timeout_ms,
-                       UINT32_MAX),
+    /* -1: the mode's default (fabric 2500 ms, two-node none) */
+    DEFINE_PROP_INT32("call-timeout-ms", QntbState, call_timeout_prop, -1),
     DEFINE_PROP_STRING("x-mute-calls", QntbState, mute_path),
 };
 
