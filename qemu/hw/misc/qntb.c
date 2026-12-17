@@ -1462,10 +1462,11 @@ static void qntb_session_over(QntbPeer *p)
  * Under lock: a call to @p on connection @c failed: no answer (@late: past
  * its deadline, not just silence), or it could not be sent (@c may be NULL
  * then: there was no connection). Before the connection is dropped, the
- * peer's link goes down, PEER_DROP is set and its unanswered messages fail,
- * so the BAR0 read that made the call never returns all ones with UP = 1,
- * nor a MSG_STS that still says "delivered". Not if a newer session with the
- * peer is current: that one did not fail.
+ * peer's link goes down and its unanswered messages fail, so the BAR0 read
+ * that made the call never returns all ones with UP = 1, nor a MSG_STS that
+ * still says "delivered". Not if a newer session with the peer is current:
+ * that one did not fail. The call itself sets PEER_DROP in every case
+ * (qntb_call_conn).
  *
  * After a missed deadline the peer is not bound again for a while
  * (damping): a peer that is alive but never answers would otherwise
@@ -1484,7 +1485,6 @@ static void qntb_call_failed(QntbPeer *p, QntbConn *c, bool late)
     if (newer) {
         return;
     }
-    qntb_peer_dropped(p);
     qntb_session_over(p);
     if (late && c && qntb_conn_current(c) && !c->charged) {
         uint32_t wait = p->rebind_wait;
@@ -1626,12 +1626,14 @@ static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
                      QNTB_CALL_TIMEOUT_MS, qntb_msg_name(type));
         }
     }
+    qemu_mutex_lock(&s->lock);
+    /* all ones always come with PEER_DROP (SPEC §7.4), newer session or not */
+    qntb_peer_dropped(p);
     if (!w.done || !w.conn) {
         /* no answer, or not sent; else its DISCONNECTED was applied */
-        qemu_mutex_lock(&s->lock);
         qntb_call_failed(p, c, late);
-        qemu_mutex_unlock(&s->lock);
     }
+    qemu_mutex_unlock(&s->lock);
     if (!w.done) {
         qntb_conn_drop(c);
     }
