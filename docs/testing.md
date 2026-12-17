@@ -239,7 +239,9 @@ other VMs read the first VM's scratchpads meanwhile without delay. Run it
 with
 `QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-deadline.sh`;
 with `QNTB_OPTS_A=call-timeout-ms=4000 TEST_ARGS=4000` the wait outlives
-the 2 s silence timeout, which shows that only the deadline ends it.
+the 2 s silence timeout, which shows that only the deadline ends it. A
+deadline of 1000 ms leaves tolerances of 250 and 500 ms: not for sanitizer
+builds.
 
 `tests/f8-damping.sh` checks the damping wait and the first register read
 after a missed deadline. `tests/kmod/ntb_msgtest` sends a message to the
@@ -252,7 +254,9 @@ the muted VM is killed while its wait is 8 s: the restarted one must be
 present again long before that. Run it with
 `QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-damping.sh`,
 and with `QNTB_OPTS_A=x-mute-calls=$PWD/out/share/sync/a.mute TEST_ARGS=a`,
-where the last VM, the end that connects, does the damping.
+where the last VM, the end that connects, does the damping. Run it with
+`FAST_MW=off` too: only then can the first read show a status that is
+updated late.
 
 `tests/f2-msgorder.sh` checks that a message does not overtake the window
 writes before it: the sender fills 4 KiB with the round number and sends
@@ -270,7 +274,8 @@ knows, for example, that the devices run with `msg=off`.
 
 `run-vm.sh` writes the NTB `-device` arguments into each VM log. A fabric
 test may write `out/share/expect-log.txt` (lines of `<vm> <regex>`); the
-run fails unless that VM's QEMU log matches each one.
+run fails unless that VM's QEMU log matches each one, k times if the line is
+given k times.
 
 ## Writing a test
 

@@ -64,7 +64,8 @@ pidx_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 - 1)); fi; }
 port_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 + 1)); fi; }
 me_at() { if [ "$P" -lt "$1" ]; then echo "$P"; else echo $((P - 1)); fi; }   # our pidx at port $1
 DL=$(cat $SHARE/test-args); DL=${DL:-2500}
-# tolerances, which must stay below one deadline more or less (see cut_ms)
+# tolerances, which must stay below one deadline more or less (see cut_ms);
+# at 1000 ms that is 250 and 500 ms, too little for slow (sanitizer) builds
 EARLY=$((DL / 4)); [ $EARLY -gt 500 ] && EARLY=500
 LATE=$((DL / 2)); [ $LATE -gt 1000 ] && LATE=1000
 FAST=$(cat $SHARE/fast-mw 2>/dev/null)

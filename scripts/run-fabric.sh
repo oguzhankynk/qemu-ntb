@@ -43,7 +43,7 @@
 # out/share/result-<x>.txt. A QEMU log with an assertion failure or a
 # sanitizer error fails the run. A guest may write out/share/expect-log.txt,
 # lines of "<vm> <extended regex>": the run fails unless a log of that VM
-# matches each regex.
+# matches each regex; a line given k times needs k matching log lines.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -265,11 +265,12 @@ for f in "$LOGS"/vm-*.log; do
 done
 
 if [ -f "$SHARE/expect-log.txt" ]; then
-    while read -r x re; do
+    while read -r k x re; do
         [ -n "$x" ] || continue
-        grep -qsE "$re" "$LOGS/vm-$x".log "$LOGS/vm-$x"-boot*.log ||
-            harness_fail "VM $x: no QEMU log line matches '$re'"
-    done < "$SHARE/expect-log.txt"
+        n=$(cat "$LOGS/vm-$x".log "$LOGS/vm-$x"-boot*.log 2>/dev/null | grep -caE "$re")
+        [ "$n" -ge "$k" ] ||
+            harness_fail "VM $x: $n QEMU log lines match '$re', want $k"
+    done < <(sort "$SHARE/expect-log.txt" | uniq -c)
 fi
 
 for x in "${VMS[@]}"; do

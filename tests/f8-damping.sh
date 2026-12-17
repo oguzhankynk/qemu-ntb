@@ -21,6 +21,8 @@
 # - replace: after a fourth miss (a wait of 8 s) MUTED is killed and started
 #   again: the new device is another instance and is present again long
 #   before that.
+# With fast-mw the message itself waits for a SYNC, so the read after it comes
+# too late to show a status that is updated late: run it with FAST_MW=off too.
 # With MUTED = the first VM the CALLER is the end that connects.
 #
 # Run: QNTB_OPTS_<MUTED>=x-mute-calls=<abs path of out/share>/sync/<muted>.mute
@@ -120,7 +122,9 @@ taken_back() {
 if [ "$ME" = "$CALLER" ]; then
     : > $SHARE/expect-log.txt
     echo "$CALLER peer port $MP did not answer SYNC within call-timeout-ms" >> $SHARE/expect-log.txt
-    echo "$CALLER peer port $MP did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
+    for n in 1 2 3; do              # in each dma round it is the chunk that misses
+        echo "$CALLER peer port $MP did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
+    done
     echo "$CALLER port $MP is a new instance" >> $SHARE/expect-log.txt
     for kind in dma plain; do
         [ $kind = dma ] && dma=1 || dma=0
