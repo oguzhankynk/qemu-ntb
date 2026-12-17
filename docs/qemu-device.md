@@ -69,8 +69,8 @@ falls back to messages. See [How it works](#how-it-works).
 | `event-lag-ms` | 0 | Test: raise link events this much later; `LINK_STATUS` changes at once (interrupt latency) |
 | `state-lag-ms` | 0 | Test: apply the peer's enable state this much later, so the two ends disagree on the link for that long |
 | `drop-link-down` | `off` | Test: never raise the `LINK_DOWN` event (a driver that misses a link-down); `LINK_STATUS` and `LINK_GEN` still change |
-| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of every call to the peer (barrier SYNC, peer spad read, message-path window read, a DMA chunk's MW_RD or MW_WR), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones), the link to that peer goes down and is dropped, and that peer is taken back only after a damping wait (1 s, doubled on every further miss up to 30 s, reset once it answers a call in time). BME = 0 and a reset wait for a DMA chunk in flight at most this long. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far), and the wait for a DMA chunk has no bound. 100..60000. See Limitations |
-| `x-mute-calls` | (none) | Test only: while a file exists at this path, the device leaves SYNC, SPAD_RD, MW_RD and acked MW_WR requests unanswered (the MW ones unapplied) and goes on with everything else, keepalives included (a peer that is alive but never answers; `tests/f8-deadline.sh`) |
+| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of every call to the peer (barrier SYNC, peer spad read, message-path window read, a DMA chunk's MW_RD or MW_WR), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones), the link to that peer goes down and is dropped, and that peer is taken back only after a damping wait (1 s, doubled for every further connection that misses a deadline, up to 30 s; reset once it answers a call in time, and, in fabric mode, ended at once when the peer's device was restarted). BME = 0 and a reset wait for a DMA chunk in flight at most this long. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far), and the wait for a DMA chunk has no bound. 100..60000; -1 is the default. See Limitations |
+| `x-mute-calls` | (none) | Test only: while a file exists at this path, the device leaves SYNC, SPAD_RD, MW_RD, acked MW_WR and MSG_WR requests unanswered (the MW and MSG ones unapplied) and goes on with everything else, keepalives included (a peer that is alive but never answers; `tests/f8-deadline.sh`, `tests/f8-damping.sh`) |
 
 `mw-count`, the window sizes, `spads` and `doorbells` must be equal on both
 ends. If they differ, `LINK_STATUS.CFG_MISMATCH` is set and the link stays
@@ -173,7 +173,9 @@ Measured with the test suite on a laptop (KVM, debug guest kernel); see
   without bound. With a deadline, one read can take up to (stalled peers
   + 1) times it (a peer that is back may be stalled again by the time the
   read reaches it), and the damping wait after a missed deadline bounds
-  how often one such peer costs it again. The guest CPU often waits with
+  how often one such peer costs it again. A read that gives up on a peer
+  already shows its link down and the messages it did not acknowledge as
+  not delivered (`MSG_STS`). The guest CPU often waits with
   interrupts off (interrupt handlers, `ntb_pingpong`, the driver's
   `PEER_SEL` lock) and the whole QEMU main loop waits with it. Default guest
   watchdogs (hard lockup 10 s, soft lockup 20 s, RCU stall 21 s) allow this;

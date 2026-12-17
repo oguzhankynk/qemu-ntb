@@ -126,10 +126,13 @@ struct hello_v3 {
     uint32_t ports;         /* ports in the fabric */
     uint64_t fabric_id;
     uint32_t msgs;          /* message registers: 4, or 0 (msg=off) */
+    uint64_t instance;      /* random, not 0, new for every device created */
 };
 ```
 
-A `HELLO` without `msgs` (an older build) counts as `msgs = 0`.
+Fields missing at the end (an older build) count as 0. `instance` tells a
+restarted port from one that only reconnects (see the damping below); it is
+not part of the configuration.
 
 An accepted connection is unbound until its first `HELLO`; it is closed if
 none comes within 5 s. The `HELLO` is refused (the connection is closed)
@@ -154,7 +157,9 @@ and answers status 0. It answers every `MSG_WR` with `MSG_ACK`, in stream
 order. The sender applies `MSG_ACK` in stream order too, so the answer to
 a later `SYNC` comes after it: a BAR0 read after the write sees
 `MSG_STS` bit 16 + k set if the message was not delivered (status 1 or 2,
-or the session ended before the `MSG_ACK`). A sender that is not
+or the session ended before the `MSG_ACK`). That includes the read whose own
+`SYNC` misses the call deadline or can't be sent: the sender fails its
+unanswered messages to that port before the read completes. A sender that is not
 connected, or whose link to that port is down, does not send and sets
 that bit at once.
 
@@ -172,12 +177,22 @@ path to what the peer may reach anyway; a `MSG_ACK` answers the peer). A
 so do `REVOKE` and `MSG_WR`.
 
 A port that misses a call deadline (`call-timeout-ms`) is not bound again
-for a while: 1 s, doubled on every further miss up to 30 s, and reset once
-it answers a call in time. Meanwhile its `HELLO` is refused, and this end
-does not connect to it.
+for a while: 1 s, doubled for every further connection that misses one, up
+to 30 s. Several calls that miss it on the same connection count once. The
+wait starts over once the port answers a call in time with a `RESP`; a call
+that ends because its connection did, or that could not be sent, does not
+reset it, nor does it count as a miss. Meanwhile the port's `HELLO` is
+refused. A `HELLO` with another `instance` than the last one bound ends the
+damping at once: the port was restarted. To learn that, the connecting end
+goes on connecting (about once a second) but sends its own `HELLO` only
+after it has accepted the peer's. In two-node mode `HELLO` has no
+`instance`, so a restarted peer waits the damping out; the listening end
+meanwhile accepts connections and closes them at once.
 
 ## Liveness
 
 Each end sends `PING` every 500 ms. An end that has received nothing for
 2 seconds closes the connection and reports the peer as gone. A request
-that gets no answer in that time also closes the connection.
+that gets no answer in that time also closes the connection. An end whose
+request fails (no answer, or not sent) takes its link to that peer down at
+once, not only when the connection has ended.
