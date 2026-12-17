@@ -3765,9 +3765,9 @@ static void qntb_conn_run(QntbConn *c)
 
 /*
  * Two-node mode, damping: wait until the peer may be bound again. The
- * listening end goes on accepting and closes the connection at once:
- * otherwise the peer's connect() could block on a full backlog, and its
- * unplug or exit with it. One every 100 ms, as the peer tries again at once.
+ * listening end goes on accepting and closes the connection at once: one
+ * that waited in the backlog would look alive to the peer, and each of its
+ * BAR0 reads would wait for a SYNC on it.
  */
 static void qntb_rebind_wait(QntbState *s, QntbPeer *p)
 {
@@ -3776,18 +3776,41 @@ static void qntb_rebind_wait(QntbState *s, QntbPeer *p)
     while (!qatomic_read(&s->stopping) && (left = qntb_rebind_left(p)) > 0) {
         struct pollfd pfd = { .fd = s->listen_fd, .events = POLLIN };
 
-        if (s->server && poll(&pfd, 1, 0) > 0) {
-            int fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        int fd = -1;
 
-            if (fd >= 0) {
-                close(fd);
+        if (s->server) {
+            if (poll(&pfd, 1, MIN(left, 100)) == 0) {
+                continue;
             }
+            fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         }
-        g_usleep(MIN(left, 100) * 1000);
+        if (fd >= 0) {
+            close(fd);
+        } else {
+            g_usleep(MIN(left, 100) * 1000);
+        }
     }
 }
 
-/* Two-node mode: the link thread, one connection after the other. */
+/* Wait until the DISCONNECTED of @c was applied; did it get a HELLO_ACK? */
+static bool qntb_wait_ended(QntbState *s, QntbConn *c)
+{
+    bool ack;
+
+    while (!qatomic_load_acquire(&c->ended) && !qatomic_read(&s->stopping)) {
+        g_usleep(10 * 1000);
+    }
+    qemu_mutex_lock(&s->lock);
+    ack = c->got_ack;
+    qemu_mutex_unlock(&s->lock);
+    return ack;
+}
+
+/*
+ * Two-node mode: the link thread, one connection after the other. The
+ * connecting end pauses after one that ended before its handshake: the
+ * listening end closes them at once while it damps us.
+ */
 static void qntb_link_two_node(QntbState *s)
 {
     QntbPeer *p = qntb_peer0(s);
@@ -3811,6 +3834,9 @@ static void qntb_link_two_node(QntbState *s)
             break;
         }
         qntb_conn_run(c);
+        if (!s->server && !qntb_wait_ended(s, c)) {
+            g_usleep(100 * 1000);
+        }
         qntb_conn_put(c);
     }
 }
@@ -3847,13 +3873,7 @@ static void qntb_link_connect(QntbState *s, int port)
             break;
         }
         qntb_conn_run(c);
-        while (!qatomic_load_acquire(&c->ended) &&
-               !qatomic_read(&s->stopping)) {
-            g_usleep(10 * 1000);
-        }
-        qemu_mutex_lock(&s->lock);
-        done = qatomic_read(&c->bound) && c->got_ack;
-        qemu_mutex_unlock(&s->lock);
+        done = qntb_wait_ended(s, c) && qatomic_read(&c->bound);
         qntb_conn_put(c);
         left = qntb_rebind_left(p);
         left = done ? 0 : left > 0 ? MIN(left, QNTB_REFUSED_MS)
