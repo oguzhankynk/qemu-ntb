@@ -3737,12 +3737,26 @@ static void qntb_conn_run(QntbConn *c)
     qntb_enqueue_event(c, QNTB_EV_DISCONNECTED);
 }
 
-/* Damping: wait until peer @p may be bound again (qntb_call_failed). */
+/*
+ * Two-node mode, damping: wait until the peer may be bound again. The
+ * listening end goes on accepting and closes the connection at once:
+ * otherwise the peer's connect() could block on a full backlog, and its
+ * unplug or exit with it. One every 100 ms, as the peer tries again at once.
+ */
 static void qntb_rebind_wait(QntbState *s, QntbPeer *p)
 {
     int64_t left;
 
     while (!qatomic_read(&s->stopping) && (left = qntb_rebind_left(p)) > 0) {
+        struct pollfd pfd = { .fd = s->listen_fd, .events = POLLIN };
+
+        if (s->server && poll(&pfd, 1, 0) > 0) {
+            int fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
         g_usleep(MIN(left, 100) * 1000);
     }
 }
