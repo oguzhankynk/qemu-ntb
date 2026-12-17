@@ -6,7 +6,7 @@
 #
 # The last VM (MUTED) runs with the test-only property x-mute-calls set to
 # sync/<vm>.mute in the share; while that file exists, its device leaves
-# SYNC, SPAD_RD, MW_RD and acked MW_WR requests unanswered. The first VM
+# SYNC, SPAD_RD, MW_RD, acked MW_WR and MSG_WR requests unanswered. The first VM
 # (CALLER) then, one round each:
 # - sync: writes a peer scratchpad of MUTED (posted) and reads one of its
 #   own scratchpads, which needs a barrier SYNC with MUTED;
@@ -64,6 +64,9 @@ pidx_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 - 1)); fi; }
 port_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 + 1)); fi; }
 me_at() { if [ "$P" -lt "$1" ]; then echo "$P"; else echo $((P - 1)); fi; }   # our pidx at port $1
 DL=$(cat $SHARE/test-args); DL=${DL:-2500}
+# tolerances, which must stay below one deadline more or less (see cut_ms)
+EARLY=$((DL / 4)); [ $EARLY -gt 500 ] && EARLY=500
+LATE=$((DL / 2)); [ $LATE -gt 1000 ] && LATE=1000
 FAST=$(cat $SHARE/fast-mw 2>/dev/null)
 log "fabric: $ME port $P of $N, caller $CALLER, muted $MUTED, deadline $DL ms, fast-mw $FAST"
 [ $N -ge 3 ] || { fail "needs N >= 3 (a bystander)"; log "RESULT: $FAILS failures"; exit 0; }
@@ -143,7 +146,8 @@ round() {
 # the read itself also includes the shell's own work around it. The guest
 # clock may lose a little time while a vCPU holds the BQL for that long
 # (the clocksource watchdog can switch it to a clock read through QEMU), so
-# the lower bounds allow 500 ms; the upper bounds allow one deadline only.
+# the lower bounds allow EARLY ms (500 at most); the upper bounds allow LATE
+# ms (1000 at most), too little for a second deadline.
 mark() { echo "f8-deadline: $1" > /dev/kmsg; }
 cut_ms() {          # <marker>: ms from the marker to MUTED's link down
     dmesg | awk -v m="f8-deadline: $1" -v d="peer $MI (port $MP): link down" '
@@ -160,7 +164,7 @@ back_ms() {         # <marker>: ms from MUTED's link down to its link up
         dn && index($0, u) { printf "%d\n", t($0) - dn; exit }'
 }
 check_cut() {       # <what> <marker>
-    c=$(cut_ms $2); lo=$((DL - 500)); hi=$((DL + 1000))
+    c=$(cut_ms $2); lo=$((DL - EARLY)); hi=$((DL + LATE))
     if [ -n "$c" ] && [ $c -ge $lo ] && [ $c -le $hi ]; then
         pass "$1: the wait ended at the deadline, $c ms (deadline $DL)"
     else
@@ -170,7 +174,7 @@ check_cut() {       # <what> <marker>
         pass "$1: the wait outlived the 2 s silence timeout: keepalives kept it alive"
 }
 check_read() {      # <what> <ms the read took>
-    [ $2 -ge $((DL - 500)) ] && [ $2 -le $((DL + 1500)) ] &&
+    [ $2 -ge $((DL - EARLY)) ] && [ $2 -le $((DL + LATE)) ] &&
         pass "$1: the read took $2 ms, one deadline" || fail "$1: the read took $2 ms"
 }
 quick_read() {      # <what>: a local scratchpad read that must not wait
@@ -240,7 +244,8 @@ read_dma() {
     cmd=$(cmd_get)
     t0=$(now_ms); cmd_set $((cmd & ~4)); t1=$(now_ms)
     cmd_set $cmd
-    [ $((t1 - t0)) -ge $((DL - 1000)) ] && [ $((t1 - t0)) -le $((DL + 1000)) ] &&
+    # the chunk began 0.5 s before
+    [ $((t1 - t0)) -ge $((DL - 500 - EARLY)) ] && [ $((t1 - t0)) -le $((DL - 500 + LATE)) ] &&
         pass "dma: BME = 0 waited $((t1 - t0)) ms for the chunk in flight, up to its deadline" ||
         fail "dma: BME = 0 took $((t1 - t0)) ms (deadline $DL, the chunk began 0.5 s before)"
     wait

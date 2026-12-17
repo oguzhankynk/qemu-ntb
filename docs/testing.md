@@ -225,7 +225,7 @@ and that the VM comes back after `.cont`.
 
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
-muted, its device answers no SYNC, SPAD_RD, MW_RD or acked MW_WR but keeps
+muted, its device answers no SYNC, SPAD_RD, MW_RD, acked MW_WR or MSG_WR but keeps
 sending keepalives. The first VM then, one round each, makes a barrier
 read after a posted write (a SYNC), a peer scratchpad read (a SPAD_RD)
 and, with fast-mw off, clears BME while a DMA copy into the muted VM's
@@ -240,6 +240,28 @@ with
 `QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-deadline.sh`;
 with `QNTB_OPTS_A=call-timeout-ms=4000 TEST_ARGS=4000` the wait outlives
 the 2 s silence timeout, which shows that only the deadline ends it.
+
+`tests/f8-damping.sh` checks the damping wait and the first register read
+after a missed deadline. `tests/kmod/ntb_msgtest` sends a message to the
+muted VM and reads `MSG_STS` and the link mask right after it in the
+kernel: they must say "not delivered" and "down" already. Three misses in a
+row must cost about 1, 2 and 4 s from link down to link up, with a DMA
+chunk waiting as well (its call misses the deadline first and ends the
+other one) and without; one answer in between starts the waits over. Then
+the muted VM is killed while its wait is 8 s: the restarted one must be
+present again long before that. Run it with
+`QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/c.mute scripts/run-fabric.sh 3 tests/f8-damping.sh`,
+and with `QNTB_OPTS_A=x-mute-calls=$PWD/out/share/sync/a.mute TEST_ARGS=a`,
+where the last VM, the end that connects, does the damping.
+
+`tests/f2-msgorder.sh` checks that a message does not overtake the window
+writes before it: the sender fills 4 KiB with the round number and sends
+the number, and the receiver compares the window in its message interrupt.
+For 800 more rounds the receiver polls `MSG_STS` in the kernel instead,
+which sees a message microseconds after it arrived.
+With `TEST_ARGS=refused QNTB_OPTS_A=state-lag-ms=4000 QNTB_OPTS_B=link-dwell-ms=0`
+it checks instead a message that the target refuses because its link is
+disabled, while the sender still sees it up.
 
 `run-fabric.sh` writes `QNTB_OPTS` to `out/share/qntb-opts`, so a test
 knows, for example, that the devices run with `msg=off`.
