@@ -16,7 +16,8 @@
  *          file to the next), send it in message 0, wait for the answer
  *          (message 1); read: "<rounds answered> <bad>"
  *   poll   write "<count>": receive count messages 0 by polling MSG_STS with
- *          the event masked, at most 60 s: it sees a message a few us after
+ *          the event masked, at most poll_s seconds (module parameter);
+ *          read: 1 while it polls. It sees a message a few us after
  *          it arrived, much earlier than an interrupt handler
  *   rx     read: "<messages 0 received> <bad>"
  * Every device opens an inbound window of BUF_SIZE bytes for every peer. When
@@ -69,6 +70,10 @@ struct msgtest {
 };
 
 static struct dentry *msgtest_root;
+
+static unsigned int poll_s = 120;
+module_param(poll_s, uint, 0644);
+MODULE_PARM_DESC(poll_s, "longest time one write to poll may take, seconds");
 
 /* Message 0 has arrived: check the window behind it and answer. */
 static void msgtest_rx(struct msgtest *mt)
@@ -177,6 +182,9 @@ DEFINE_SHOW_STORE_ATTRIBUTE(send);
 
 static int poll_show(struct seq_file *s, void *unused)
 {
+	struct msgtest *mt = s->private;
+
+	seq_printf(s, "%d\n", READ_ONCE(mt->polling));
 	return 0;
 }
 
@@ -184,7 +192,7 @@ static ssize_t poll_write(struct file *f, const char __user *ubuf, size_t len,
 			  loff_t *off)
 {
 	struct msgtest *mt = file_inode(f)->i_private;
-	unsigned long end = jiffies + 60 * HZ;
+	unsigned long end = jiffies + poll_s * HZ;
 	unsigned int count;
 	int ret;
 

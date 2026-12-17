@@ -6,9 +6,10 @@
 # interrupt, before anything else (ntb_msgtest): a message must never
 # overtake the writes before it (SPEC 13), with direct stores (fast-mw) or
 # without. TEST_ARGS: rounds per pair (default 50).
-# Then VM b receives 800 more messages of VM a by polling MSG_STS in the
-# kernel: that sees a message within microseconds, when a write that it had
-# overtaken would still be on its way.
+# Then the same for 8 times as many rounds per pair with the receiver polling
+# MSG_STS in the kernel: that sees a message within microseconds, when a
+# write that it had overtaken would still be on its way. The interrupt comes
+# too late for that: those rounds check delivery through the event only.
 #
 # TEST_ARGS=refused: a message that the target refuses (MSG_ACK status 2).
 # VM b disables its link, and VM a, which applies that late, still sends: the
@@ -70,7 +71,7 @@ if [ "$ARG" = refused ]; then
             fail "refused: sts 0x$1, up mask 0x$2, want bit 18 and bit 0"
     fi
 else
-    R=${ARG:-50}
+    R=${ARG:-50}; PR=$((R * 8))
     S=0; while [ $S -lt $N ]; do
         if [ $P = $S ]; then
             j=0; while [ $j -lt $NP ]; do
@@ -82,20 +83,27 @@ else
             done
         fi
         barrier sent$S
+        # the same with the receiver polling, one pair after the other
+        T=0; while [ $T -lt $N ]; do
+            if [ $T != $S ] && [ $P = $T ]; then
+                echo $PR > $D/poll &
+                while [ "$(cat $D/poll)" != 1 ] && kill -0 $! 2>/dev/null; do :; done
+                touch $SYNC/polling$S-$T
+                wait $! || fail "port $S -> port $T, polled: not all messages came"
+            elif [ $T != $S ] && [ $P = $S ]; then
+                wait_file $SYNC/polling$S-$T 60 || fail "port $T does not poll"
+                j=$T; [ $T -gt $P ] && j=$((T - 1))
+                echo "$j $PR" > $D/order || fail "order, polled: peer $j: error"
+                [ "$(cat $D/order)" = "$PR 0" ] &&
+                    pass "port $S -> port $T, polled: $PR messages, the window was complete at each" ||
+                    fail "port $S -> port $T, polled: rounds and bad ones: $(cat $D/order), want $PR 0"
+            fi
+            T=$((T + 1))
+        done
+        barrier polled$S
         S=$((S + 1))
     done
-    want=$((R * NP))
-    if [ "$ME" = b ]; then
-        touch $SYNC/polling
-        echo 800 > $D/poll && want=$((want + 800)) || fail "poll: error"
-    elif [ "$ME" = a ]; then
-        wait_file $SYNC/polling 60; sleep 0.3
-        echo "0 800" > $D/order || fail "poll: order: error"
-        [ "$(cat $D/order)" = "800 0" ] &&
-            pass "port 0 -> port 1, polled: 800 messages, the window was complete at each" ||
-            fail "port 0 -> port 1, polled: rounds and bad ones: $(cat $D/order), want 800 0"
-    fi
-    barrier polled
+    want=$(((R + PR) * NP))
     [ "$(cat $D/rx)" = "$want 0" ] && pass "received $want messages, none early" ||
         fail "received and early: $(cat $D/rx), want $want 0"
 fi

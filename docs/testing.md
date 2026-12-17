@@ -257,8 +257,10 @@ where the last VM, the end that connects, does the damping.
 `tests/f2-msgorder.sh` checks that a message does not overtake the window
 writes before it: the sender fills 4 KiB with the round number and sends
 the number, and the receiver compares the window in its message interrupt.
-For 800 more rounds the receiver polls `MSG_STS` in the kernel instead,
-which sees a message microseconds after it arrived.
+In 8 times as many further rounds per pair the receiver polls `MSG_STS` in
+the kernel, which sees a message microseconds after it arrived. Only these
+rounds can catch a message that overtakes writes still in the receiver's
+queue; an interrupt comes too late.
 With `TEST_ARGS=refused QNTB_OPTS_A=state-lag-ms=4000 QNTB_OPTS_B=link-dwell-ms=0`
 it checks instead a message that the target refuses because its link is
 disabled, while the sender still sees it up.
