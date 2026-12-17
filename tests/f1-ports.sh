@@ -69,6 +69,28 @@ ALLY=$(i=0; while [ $i -lt $NP ]; do printf Y; i=$((i + 1)); done)
 FULL=$(((1 << NP) - 1))
 # wait_link <pidx> <Y|N> <seconds>
 wait_link() { w=0; while [ "$(links | cut -c$(($1 + 1)))" != "$2" ]; do w=$((w + 1)); [ $w -gt $(($3 * 10)) ] && return 1; sleep 0.1; done; }
+# Did the event record show pidx $1 down after all peers were up? A replaced
+# VM can be back after its 100 ms hold-off, which sampling the link misses.
+went_down() {
+    up=""
+    while read -r n m; do
+        case "$m" in *[!0-9a-f]*|"") continue ;; esac
+        m=$((0x$m))
+        [ $m = $FULL ] && up=1
+        [ -n "$up" ] && [ $(((m >> $1) & 1)) = 0 ] && return 0
+    done < $LR/record
+    return 1
+}
+# wait_down <pidx> <seconds>
+wait_down() {
+    w=0; sampled=no
+    while :; do
+        [ "$(links | cut -c$(($1 + 1)))" = N ] && sampled=yes
+        went_down $1 && break
+        w=$((w + 1)); [ $w -gt $(($2 * 10)) ] && return 1; sleep 0.1
+    done
+    log "INFO peer$1: down in the event record, seen by sampling too: $sampled"
+}
 [ "$(links)" = "$ALLN" ] && pass "all links down before link enable" || fail "links before enable: $(links)"
 
 [ "$BOOT" = 1 ] && barrier loaded
@@ -126,7 +148,9 @@ if [ "$ME" != "$VICTIM" ]; then
     MON=$!
     barrier up
     VI=$(pidx_of $VP)
-    wait_link $VI N 60 && pass "peer$VI ($VICTIM) link down after the kill" ||
+    # replace: the link may be up again already, so the record decides
+    if [ "$MODE" = replace ]; then wait_down $VI 60; else wait_link $VI N 60; fi &&
+        pass "peer$VI ($VICTIM) link down after the kill" ||
         fail "peer$VI ($VICTIM) link did not go down"
     touch $SYNC/$ME.down
     # replace: the harness starts the VM again by itself
