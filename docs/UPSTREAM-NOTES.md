@@ -49,7 +49,8 @@ Recipients: the NTB maintainers (Jon Mason, Dave Jiang, Allen Hubbe),
 
 **Evidence.** `tests/p5-selftest-fix.sh`, in the same VM:
 1. unmodified `ntb_test.sh` + the kernel's `ntb_tool` → fails in the MW test,
-2. unmodified `ntb_test.sh` + `ntb_tool` with `fix.diff` applied → passes completely.
+2. `ntb_test.sh` + `ntb_tool` with `fix.diff` applied → passes completely
+   (the script with only the MSI wait of §6).
 3. with the fix, `-1:16384` is rejected.
 
 Meanwhile, the project's own test set (`tests/p5-selftest.sh`) converts the
@@ -167,3 +168,29 @@ with the device property `drop-link-down=on` on one end). A v2 waits for the
 maintainers' choice. Dave's link timing properties (`link-dwell-ms`,
 `event-lag-ms`, `state-lag-ms`, `drop-link-down`) are now part of the qntb
 device; see [The QEMU device](qemu-device.md).
+
+## 6. Linux: `ntb_test.sh` does not wait for the MSI it triggers (since the MSI test exists)
+
+Status: **not sent.** Patch: `upstream/ntb_test-msi-wait/fix.diff`.
+
+**Symptom.** The selftest fails now and then with `MSI did not trigger the
+interrupt on the remote side!`. Here it was about 1 run in 40 to 70, more on
+a busy host.
+
+**Cause.** `msi_test()` writes `ntb_msi_test`'s `trigger` file and then reads
+the peer's `irq<N>_occurrences` once. The trigger is one `iowrite32()` into a
+memory window: a posted write, and the interrupt it causes is asynchronous.
+Nothing in the script or in the module orders the read after the interrupt;
+only the time `cat` takes to start hides it. With qntb the MSI passes two
+threads of the peer's QEMU (the receive thread and the main loop), about
+0.15 ms in the median, and longer than `cat` when the host keeps one of them
+waiting for a CPU.
+
+**Not a lost interrupt.** In 96000 triggers on two device versions, with the
+fast path on and off, 175 interrupts came after the first read; every one of
+them arrived, once. SPEC §13.5 promises the order of a forwarded MSI, not a
+time.
+
+**Fix.** Read the count until it changes, for up to 1 s. A lost interrupt
+still fails the test. `scripts/mkinitramfs.sh` applies the patch to the copy
+of the script in the initramfs.
