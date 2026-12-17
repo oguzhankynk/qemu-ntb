@@ -573,6 +573,25 @@ static int qntb_msg_clear_mask(struct ntb_dev *ntb, u64 mask_bits)
 }
 
 /*
+ * DATA (low half) and SRC (high half) of inbound register midx. One 64-bit
+ * read takes both from the same message. With two 32-bit reads they can come
+ * from two: a sender's link going down empties its register, and another
+ * peer's message may then be stored between the reads. The client has no way
+ * to tell, as MSG_STS reads the same before and after.
+ */
+static u64 qntb_msg_in(struct qntb_dev *q, int midx)
+{
+	u32 base = QNTB_REG_MSG_IN_BASE + midx * QNTB_REG_MSG_STRIDE;
+#ifdef CONFIG_64BIT
+	return readq(q->regs + base);
+#else
+	u64 src = qr(q, base + QNTB_MSG_IN_SRC);
+
+	return src << 32 | qr(q, base + QNTB_MSG_IN_DATA);
+#endif
+}
+
+/*
  * SRC is the sender's pidx; before the first message it is all ones, and
  * the pidx reported is then 0, as IDT does for an unknown source, so that a
  * client indexing its peers by it stays in bounds.
@@ -580,16 +599,15 @@ static int qntb_msg_clear_mask(struct ntb_dev *ntb, u64 mask_bits)
 static u32 qntb_msg_read(struct ntb_dev *ntb, int *pidx, int midx)
 {
 	struct qntb_dev *q = ntb_qdev(ntb);
-	u32 base = QNTB_REG_MSG_IN_BASE + midx * QNTB_REG_MSG_STRIDE;
+	u64 in;
 
 	if (midx < 0 || midx >= q->msg_count)
 		return ~0U;
-	if (pidx) {
-		u32 src = qr(q, base + QNTB_MSG_IN_SRC);
-
-		*pidx = qntb_pidx_valid(q, src) ? src : 0;
-	}
-	return qr(q, base + QNTB_MSG_IN_DATA);
+	in = qntb_msg_in(q, midx);
+	if (pidx)
+		*pidx = qntb_pidx_valid(q, upper_32_bits(in)) ?
+			upper_32_bits(in) : 0;
+	return lower_32_bits(in);
 }
 
 /* Callers include hrtimer context (ntb_pingpong). */
