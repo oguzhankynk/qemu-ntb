@@ -37,7 +37,9 @@
  *     blocks in sendmsg() while holding s->lock or the BQL. A peer that
  *     stops reading is dropped after a timeout or when too much is queued.
  *     It also sends a keepalive when nothing went out for QNTB_PING_MS.
- *   - dma thread: runs the DMA channels, also without the BQL.
+ *   - dma threads, one per DMA channel: each runs its channel, also without
+ *     the BQL. A chunk that waits for a stalled peer holds up only its own
+ *     channel. Between channels there is no order (SPEC §9).
  * Because nothing on the receive side needs the BQL, a vCPU may wait for
  * the peer while holding it: two QEMUs cannot deadlock on each other. A
  * wait ends after QNTB_CALL_TIMEOUT_MS without a sign of life from the
@@ -363,7 +365,13 @@ typedef struct QEMU_PACKED {
 #define DESC_SRC_MW (1u << 1)
 #define DESC_DST_MW (1u << 2)
 
-typedef struct {
+typedef struct QntbDmaChan {
+    QntbState *s;
+    /* the channel's dma thread, its bounce buffer, and what wakes it */
+    QemuThread thread;
+    uint8_t *buf;
+    QemuCond work;              /* the channel may run, or stopping */
+    /* under s->lock; only the dma thread writes cur and starts chunks */
     uint64_t ring_base;
     uint32_t ring_size;
     bool enabled;
@@ -412,7 +420,7 @@ typedef struct QntbFastMw {
     bool mapped;            /* va holds the peer's RAM (atomic reads too) */
     uint64_t mapped_size;
     uint32_t gen;           /* bumped before every unmap (atomic reads) */
-    int dma_users;          /* DMA copies through va right now (atomic) */
+    int dma_users;          /* channels copying through va now (atomic) */
     /* main loop only, atomic reads elsewhere */
     bool live;
     uint32_t live_gen;
@@ -688,7 +696,7 @@ struct QntbState {
     bool stopping;
     QntbLinker linkers[QNTB_MAX_PORTS];
     unsigned n_linkers;
-    QemuThread apply_thread, dma_thread;
+    QemuThread apply_thread;
     bool threads_started;
 
     /* message queue from the rx threads to the apply thread */
@@ -702,9 +710,7 @@ struct QntbState {
     QLIST_HEAD(, QntbWaiter) waiters;
     uint32_t next_id;
 
-    /* dma thread */
-    QemuCond dma_cond;          /* work available / chunk finished */
-    uint8_t *dma_buf;
+    QemuCond dma_cond;          /* a DMA chunk is over (qntb_dma_wait) */
 
     /* log lines for the main loop, printed by log_bh */
     QemuMutex log_lock;
@@ -1910,9 +1916,10 @@ static void qntb_fast_apply(QntbState *s, unsigned o)
         qntb_fast_unmap(s, fm);
     } else if (!fm->mapped) {
         /*
-         * A DMA copy that started on an earlier mapping must not continue
-         * into this one (it may be a different buffer). It needs no lock
-         * to finish, so waiting here is short and safe.
+         * DMA copies (one per channel at most) that started on an earlier
+         * mapping must not continue into this one (it may be a different
+         * buffer). They need no lock to finish, and none can start while we
+         * hold fast_lock, so waiting here is short and safe.
          */
         while (qatomic_read(&fm->dma_users)) {
             g_usleep(10);
@@ -4139,8 +4146,8 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
                         .off = src };
 
         qntb_call_conn(p, conn, QNTB_MSG_MW_RD, &op, sizeof(op), NULL, 0,
-                       s->dma_buf, chunk, &code);
-    } else if (!qntb_ram_rw(s, src, s->dma_buf, chunk, false)) {
+                       c->buf, chunk, &code);
+    } else if (!qntb_ram_rw(s, src, c->buf, chunk, false)) {
         code = QNTB_DMA_ERR_LOCAL;
     }
     if (code == QNTB_OK && !fast) {
@@ -4150,8 +4157,8 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
 
             /* acked: the data is in peer memory before status is written */
             qntb_call_conn(p, conn, QNTB_MSG_MW_WR, &op, sizeof(op),
-                           s->dma_buf, chunk, NULL, 0, &code);
-        } else if (!qntb_ram_rw(s, dst, s->dma_buf, chunk, true)) {
+                           c->buf, chunk, NULL, 0, &code);
+        } else if (!qntb_ram_rw(s, dst, c->buf, chunk, true)) {
             code = QNTB_DMA_ERR_LOCAL;
         }
     }
@@ -4197,24 +4204,23 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
     }
 }
 
+/*
+ * The dma thread of one channel. It is the only one that starts chunks of
+ * the channel, one at a time: after a stop, a reset or an error the next
+ * chunk waits until the abandoned one is over.
+ */
 static void *qntb_dma_thread(void *opaque)
 {
-    QntbState *s = opaque;
+    QntbDmaChan *c = opaque;
+    QntbState *s = c->s;
 
     rcu_register_thread();      /* qntb_ram_rw() uses RCU */
     qemu_mutex_lock(&s->lock);
-    while (!s->stopping) {
-        bool worked = false;
-
-        /* one chunk per channel per round: channels progress evenly */
-        for (unsigned i = 0; i < s->dma_channels && !s->stopping; i++) {
-            if (qntb_dma_runnable(&s->dma[i])) {
-                qntb_dma_step(s, &s->dma[i]);
-                worked = true;
-            }
-        }
-        if (!worked && !s->stopping) {
-            qemu_cond_wait(&s->dma_cond, &s->lock);
+    while (!qatomic_read(&s->stopping)) {
+        if (qntb_dma_runnable(c)) {
+            qntb_dma_step(s, c);
+        } else {
+            qemu_cond_wait(&c->work, &s->lock);
         }
     }
     qemu_mutex_unlock(&s->lock);
@@ -4378,7 +4384,7 @@ static void qntb_dma_write(QntbState *s, unsigned ci, uint32_t field,
             break;
         }
         c->enabled = true;
-        qemu_cond_broadcast(&s->dma_cond);
+        qemu_cond_signal(&c->work);
         break;
     case QNTB_DMA_HEAD:
         if (c->err) {
@@ -4389,7 +4395,7 @@ static void qntb_dma_write(QntbState *s, unsigned ci, uint32_t field,
             break;
         }
         c->head = val;
-        qemu_cond_broadcast(&s->dma_cond);
+        qemu_cond_signal(&c->work);
         break;
     default:
         break;
@@ -5132,7 +5138,7 @@ static void qntb_write_config(PCIDevice *pd, uint32_t addr, uint32_t val,
         }
     }
     if (ranges_overlap(addr, len, PCI_COMMAND, 2) && !qntb_bme(s)) {
-        /* SPEC §2: BME = 0 stops DMA; wait for a chunk in flight. */
+        /* SPEC §2: BME = 0 stops DMA; wait for the chunks in flight. */
         qemu_mutex_lock(&s->lock);
         for (unsigned i = 0; i < s->dma_channels; i++) {
             QntbDmaChan *c = &s->dma[i];
@@ -5142,7 +5148,6 @@ static void qntb_write_config(PCIDevice *pd, uint32_t addr, uint32_t val,
                 qntb_dma_fail(s, c, QNTB_DMA_ERR_BME);
             }
         }
-        qemu_cond_broadcast(&s->dma_cond);
         qntb_dma_barrier(s);
         qemu_mutex_unlock(&s->lock);
     }
@@ -5163,7 +5168,6 @@ static void qntb_reset(DeviceState *dev)
     for (unsigned k = 0; k < s->n_peers; k++) {
         qntb_update_link(&s->peers[k]);
     }
-    qemu_cond_broadcast(&s->dma_cond);
     /* function reset: no DMA chunk may still be moving afterwards */
     qntb_dma_wait(s, true);
     qemu_mutex_unlock(&s->lock);
@@ -5315,7 +5319,9 @@ static void qntb_stop_threads(QntbState *s)
     qemu_cond_broadcast(&s->q_cond);
     qemu_mutex_unlock(&s->q_lock);
     qemu_mutex_lock(&s->lock);
-    qemu_cond_broadcast(&s->dma_cond);
+    for (unsigned i = 0; i < s->dma_channels; i++) {
+        qemu_cond_signal(&s->dma[i].work);
+    }
     qemu_mutex_unlock(&s->lock);
     qntb_fail_waiters(s, 0);
 
@@ -5323,7 +5329,9 @@ static void qntb_stop_threads(QntbState *s)
         qemu_thread_join(&s->linkers[i].thread);
     }
     qemu_thread_join(&s->apply_thread);
-    qemu_thread_join(&s->dma_thread);
+    for (unsigned i = 0; i < s->dma_channels; i++) {
+        qemu_thread_join(&s->dma[i].thread);
+    }
     s->threads_started = false;
 }
 
@@ -5546,7 +5554,11 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     qemu_cond_init(&s->dma_cond);
     QSIMPLEQ_INIT(&s->queue);
     QLIST_INIT(&s->waiters);
-    s->dma_buf = g_malloc(QNTB_DMA_CHUNK);
+    for (unsigned i = 0; i < s->dma_channels; i++) {
+        s->dma[i].s = s;
+        s->dma[i].buf = g_malloc(QNTB_DMA_CHUNK);
+        qemu_cond_init(&s->dma[i].work);
+    }
     s->irq_bh = qemu_bh_new_guarded(qntb_irq_bh, s,
                                     &DEVICE(s)->mem_reentrancy_guard);
     s->evt_lag_timer = timer_new_ms(QEMU_CLOCK_REALTIME, qntb_evt_lag_timer, s);
@@ -5582,8 +5594,12 @@ static void qntb_realize(PCIDevice *pd, Error **errp)
     }
     qemu_thread_create(&s->apply_thread, "qntb-apply", qntb_apply_thread, s,
                        QEMU_THREAD_JOINABLE);
-    qemu_thread_create(&s->dma_thread, "qntb-dma", qntb_dma_thread, s,
-                       QEMU_THREAD_JOINABLE);
+    for (unsigned i = 0; i < s->dma_channels; i++) {
+        g_autofree char *name = g_strdup_printf("qntb-dma%u", i);
+
+        qemu_thread_create(&s->dma[i].thread, name, qntb_dma_thread,
+                           &s->dma[i], QEMU_THREAD_JOINABLE);
+    }
     s->threads_started = true;
 }
 
@@ -5620,7 +5636,10 @@ static void qntb_exit(PCIDevice *pd)
     qemu_remove_exit_notifier(&s->log_exit);
     qemu_bh_delete(s->log_bh);
     qntb_fast_exit(s);
-    g_free(s->dma_buf);
+    for (unsigned i = 0; i < s->dma_channels; i++) {
+        g_free(s->dma[i].buf);
+        qemu_cond_destroy(&s->dma[i].work);
+    }
     migrate_del_blocker(&s->migration_blocker);
     msix_uninit(pd, &s->bar1, &s->bar1);
     qemu_cond_destroy(&s->dma_cond);

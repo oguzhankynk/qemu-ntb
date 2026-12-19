@@ -69,7 +69,7 @@ falls back to messages. See [How it works](#how-it-works).
 | `event-lag-ms` | 0 | Test: raise link events this much later; `LINK_STATUS` changes at once (interrupt latency) |
 | `state-lag-ms` | 0 | Test: apply the peer's enable state this much later, so the two ends disagree on the link for that long |
 | `drop-link-down` | `off` | Test: never raise the `LINK_DOWN` event (a driver that misses a link-down); `LINK_STATUS` and `LINK_GEN` still change |
-| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of every call to the peer (barrier SYNC, peer spad read, message-path window read, a DMA chunk's MW_RD or MW_WR), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones), the link to that peer goes down and is dropped, and that peer is taken back only after a damping wait (1 s, doubled for every further connection that misses a deadline, up to 30 s; reset once it answers a call in time, and, in fabric mode, ended at once when the peer's device was restarted). BME = 0 and a reset wait for a DMA chunk in flight at most this long. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far), and the wait for a DMA chunk has no bound. 100..60000; -1 is the default. See Limitations |
+| `call-timeout-ms` | fabric 2500, two-node 0 | Deadline of every call to the peer (barrier SYNC, peer spad read, message-path window read, a DMA chunk's MW_RD or MW_WR), from its start, whatever the peer's keepalives say; past it the access completes (a read returns all ones), the link to that peer goes down and is dropped, and that peer is taken back only after a damping wait (1 s, doubled for every further connection that misses a deadline, up to 30 s; reset once it answers a call in time, and, in fabric mode, ended at once when the peer's device was restarted). BME = 0 and a reset wait for the DMA chunks in flight, one per channel, at most this long in total. 0: no deadline, a call ends only after 2 s without any message from the peer (the two-node behavior so far), and the wait for a DMA chunk has no bound. 100..60000; -1 is the default. See Limitations |
 | `x-mute-calls` | (none) | Test only: while a file exists at this path, the device leaves SYNC, SPAD_RD, MW_RD, acked MW_WR and MSG_WR requests unanswered (the MW and MSG ones unapplied) and goes on with everything else, keepalives included (a peer that is alive but never answers; `tests/f8-deadline.sh`, `tests/f8-damping.sh`) |
 
 `mw-count`, the window sizes, `spads` and `doorbells` must be equal on both
@@ -102,14 +102,14 @@ exchanges a SYNC message with the peer; this gives the barrier the
 specification relies on (SPEC §4): after a BAR0 read returns, everything
 this end sent before has reached the peer.
 
-Four threads per device do the work outside the vCPUs:
+These threads of the device do the work outside the vCPUs:
 
 | Thread | Job |
 |---|---|
 | rx | Owns the connection, reads messages, answers SYNC and keepalives |
 | apply | Applies the peer's operations to this VM (memory, spads, doorbells) |
 | tx | Writes queued messages to the socket |
-| dma | Runs the DMA channels |
+| dma, one per channel | Runs the channel: a channel that waits for a stalled peer does not hold up the others |
 
 None of them needs the QEMU big lock, so two QEMUs that wait for each other
 cannot deadlock. Guest memory is accessed directly; interrupts are raised

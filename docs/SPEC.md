@@ -812,6 +812,12 @@ to shared memory visible with a memory barrier.
   returns only after the mapping is gone. A reset and BME = 0 do the SYNC
   themselves. A peer process that is frozen cannot confirm; after 2 s the
   link is dropped (see `docs/qemu-device.md`, Limitations).
+- **DMA in the QEMU-internal device.** Every channel has its own thread,
+  which processes the channel's descriptors in order, chunk by chunk; the
+  channels run in parallel. While a chunk waits for a peer that does not
+  answer, only channels that use that peer are held up. After a stop, a
+  reset or an error a channel starts its next chunk only when the abandoned
+  one is over.
 - **BAR0 read latency (QEMU-internal device).** A BAR0 read waits, with the
   BQL held, for a SYNC with every peer that has a posted message of this
   end in flight (fabric mode: after a peer doorbell, every peer whose link
@@ -827,8 +833,9 @@ to shared memory visible with a memory barrier.
   Every call without an answer sets `PEER_DROP`, the barrier SYNC too, and
   also if a newer session with that peer is current by then and its `UP`
   is 1 (§7.4).
-  BME = 0 and a reset wait, with the BQL held, for a DMA chunk in flight,
-  whose call has the same deadline. Two-node mode has no deadline by
+  BME = 0 and a reset wait, with the BQL held, for the DMA chunks in
+  flight (at most one per channel), whose calls have the same deadline; the
+  wait for all of them together is bounded by one deadline as well. Two-node mode has no deadline by
   default (only the 2 s rule; a peer that sends keepalives but never
   answers holds the read without bound). The calls of one read run one
   after the other, so the worst case within one read is (the number of
