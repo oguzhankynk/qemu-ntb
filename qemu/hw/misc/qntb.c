@@ -45,8 +45,8 @@
  * wait ends after QNTB_CALL_TIMEOUT_MS without a sign of life from the
  * peer, and the link then counts as lost (SPEC Annex A). A call made with
  * the BQL held (vCPU, main loop) also ends call-timeout-ms after it started,
- * whatever the peer's keepalives say: one stalled peer holds a BAR access
- * at most that long, and N stalled peers N times that (qntb_call_conn).
+ * whatever the peer's keepalives say. N stalled peers hold a BAR access at
+ * most N + 1 times that long (SPEC Annex A).
  *
  * Barrier rule (SPEC §4): every BAR0 read first does a SYNC round trip with
  * the peer. When the reply arrives, the peer has applied everything this
