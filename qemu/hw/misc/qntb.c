@@ -4930,11 +4930,29 @@ static uint32_t qntb_peer_spad_read(QntbState *s, uint32_t idx)
     return v;
 }
 
+/*
+ * May a BAR handler still touch the device? Asked before any lock or state.
+ *
+ * A vCPU finds the region in the memory map under RCU and only then waits
+ * for the BQL. If the device is unplugged meanwhile, the handler runs after
+ * qntb_exit(): the object still exists (the old map holds a reference), its
+ * locks, timers and threads do not. stopping is set with the BQL held, and
+ * the handlers hold it from start to end (nothing they call releases it), so
+ * the answer stays true until the handler returns.
+ */
+static bool qntb_gone(QntbState *s)
+{
+    return qatomic_read(&s->stopping);
+}
+
 static uint64_t qntb_bar0_read(void *opaque, hwaddr addr, unsigned size)
 {
     QntbState *s = opaque;
     uint64_t ret = 0;
 
+    if (qntb_gone(s)) {
+        return ~0ULL;
+    }
     qntb_sync(s);
     if (!qntb_bar0_valid(addr, size)) {
         qemu_mutex_lock(&s->lock);
@@ -4996,6 +5014,9 @@ static void qntb_bar0_write(void *opaque, hwaddr addr, uint64_t val,
     QntbState *s = opaque;
     uint32_t posted;
 
+    if (qntb_gone(s)) {
+        return;
+    }
     qemu_mutex_lock(&s->lock);
     s->posted_mask = 0;
     if (!qntb_bar0_valid(addr, size)) {
@@ -5062,6 +5083,9 @@ static uint64_t qntb_mw_read(void *opaque, hwaddr addr, unsigned size)
     uint64_t off;
     unsigned o;
 
+    if (qntb_gone(s)) {
+        return ~0ULL;
+    }
     qemu_mutex_lock(&s->lock);
     if (!qntb_mw_decode(b, addr, size, &o, &off)) {
         qemu_mutex_unlock(&s->lock);
@@ -5096,6 +5120,9 @@ static void qntb_mw_write(void *opaque, hwaddr addr, uint64_t val,
     uint64_t off;
     unsigned o;
 
+    if (qntb_gone(s)) {
+        return;
+    }
     stn_le_p(buf, size, val);
     qemu_mutex_lock(&s->lock);
     if (!qntb_mw_decode(b, addr, size, &o, &off)) {
