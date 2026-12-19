@@ -223,6 +223,16 @@ that no operation begun after that takes over 200 ms (one still running
 counts), that the traffic gets back to at least 70 % of its earlier rate,
 and that the VM comes back after `.cont`.
 
+`tests/f6-dma.sh` (three or four VMs) is the same with DMA. The VMs that keep
+running copy patterns to each other and to the last one, on separate channels
+(`tests/kmod/qntb_dmaload`). When that one is stopped, the channels that copy
+to it must end with the peer error within the call deadline, and no other
+channel may stand still for half a second; after `.cont`, copies to it work
+again. In a second round the guest reads BAR0 meanwhile: no read may take
+more than two deadlines. With `TEST_ARGS=kill` the VM is killed while three
+channels copy to it: each must end within a second, and copies work after it
+has started again. Run both with `FAST_MW=off` too.
+
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
 muted, its device answers no SYNC, SPAD_RD, MW_RD, acked MW_WR or MSG_WR but keeps
