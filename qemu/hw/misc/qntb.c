@@ -1576,8 +1576,11 @@ static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
     w.id = ++s->next_id ? s->next_id : ++s->next_id;     /* never 0 */
     QLIST_INSERT_HEAD(&s->waiters, &w, next);
     ((QntbCall *)req)->id = w.id;
-    /* under resp_lock, so a disconnect can't miss this waiter */
-    if (c) {
+    /*
+     * Under resp_lock, so neither a disconnect nor qntb_stop_threads (it
+     * sets stopping, then fails the waiters) can miss this waiter.
+     */
+    if (c && !qatomic_read(&s->stopping)) {
         qemu_mutex_lock(&s->tx_lock);
         w.conn = qntb_conn_send_locked(c, type, req, rlen, data, dlen, -1);
         qemu_mutex_unlock(&s->tx_lock);
