@@ -151,7 +151,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 #define QNTB_REBIND_MAX_MS  30000
 /* two-node listener while damping: after this many quick closes, pause */
 #define QNTB_QUICK_CLOSES   3
-#define QNTB_QUICK_MS       50              /* quick: this soon after the last */
+#define QNTB_QUICK_MS       50              /* quick: so soon after the last */
 #define QNTB_CLOSE_PAUSE_MS 5
 #define QNTB_CALL_DEADLINE_MIN 100
 
@@ -446,7 +446,7 @@ struct QntbConn {
     QntbPeer *peer;             /* set once, under lock and tx_lock (atomic) */
     int refs;                   /* atomic */
     uint32_t num;               /* unique, never 0 */
-    int fd;                     /* the socket; closed after the tx thread ends */
+    int fd;                     /* the socket; closed after its tx thread */
     int want_port;              /* fabric: port we connected to, -1: accepted */
     bool bound;                 /* fabric: got a valid HELLO v3 (atomic) */
     bool ended;                 /* its DISCONNECTED was applied (atomic) */
@@ -850,7 +850,8 @@ static bool qntb_ram_rw(QntbState *s, uint64_t addr, void *buf, uint64_t len,
          */
         bool ok = l && memory_region_is_ram(sec.mr) &&
                   !memory_region_is_ram_device(sec.mr) &&
-                  !object_dynamic_cast(memory_region_owner(sec.mr), TYPE_QNTB) &&
+                  !object_dynamic_cast(memory_region_owner(sec.mr),
+                                       TYPE_QNTB) &&
                   !(is_write && (sec.readonly || sec.mr->readonly));
         uint8_t *ram;
 
@@ -4385,7 +4386,8 @@ static void qntb_dma_write(QntbState *s, unsigned ci, uint32_t field,
         }
         if (c->ring_base % 64 || c->ring_size < 2 || c->ring_size > 4096 ||
             (c->ring_size & (c->ring_size - 1)) ||
-            c->ring_base + (uint64_t)QNTB_DESC_SIZE * c->ring_size < c->ring_base ||
+            c->ring_base + (uint64_t)QNTB_DESC_SIZE * c->ring_size <
+            c->ring_base ||
             c->head - c->tail > c->ring_size) {
             qntb_dma_fail(s, c, QNTB_DMA_ERR_CONFIG);
             break;
@@ -5367,7 +5369,7 @@ static bool qntb_remove_stale_socket(const char *path, Error **errp)
         error_setg_errno(errp, errno, "qntb: socket");
         return false;
     }
-    do {                /* with a timeout, a signal ends a connect() that waits */
+    do {            /* with a timeout, a signal ends a waiting connect() */
         err = qntb_connect_fd(fd, &sa) < 0 ? errno : 0;
     } while (err == EINTR);
     close(fd);
