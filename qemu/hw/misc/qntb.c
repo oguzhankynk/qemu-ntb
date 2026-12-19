@@ -704,7 +704,7 @@ struct QntbState {
     QemuMutex tx_lock;
     uint32_t conn_seq;          /* last connection number handed out */
     int listen_fd;
-    bool stopping;
+    bool stopping;              /* set under tx_lock; else use qatomic */
     QntbLinker linkers[QNTB_MAX_PORTS];
     unsigned n_linkers;
     QemuThread apply_thread;
@@ -1895,6 +1895,14 @@ static void qntb_fast_fill(QntbState *s, uint8_t *va, uint64_t len)
  * peer's RAM through window @fm any more (mmap replaces the pages, and KVM
  * drops its translations before mmap returns). The BAR layout follows in
  * qntb_fast_bh.
+ *
+ * A DMA copy through the window may be running, on purpose: waiting for it
+ * would hold up the REVOKE. mmap(MAP_FIXED) puts the new pages in place of
+ * the old ones under the mmap lock, and a page fault meanwhile waits for
+ * that lock, so the copy finds either the peer's page or an all-ones one,
+ * never a hole. What it reads or writes there is of no use, and gen tells
+ * it so (qntb_dma_step). A thread checker reports the pair as a race all
+ * the same: it takes mmap() for a write to the range.
  */
 static void qntb_fast_unmap(QntbState *s, QntbFastMw *fm)
 {
@@ -3391,10 +3399,10 @@ static void *qntb_apply_thread(void *opaque)
         QntbConn *c;
 
         qemu_mutex_lock(&s->q_lock);
-        while (QSIMPLEQ_EMPTY(&s->queue) && !s->stopping) {
+        while (QSIMPLEQ_EMPTY(&s->queue) && !qatomic_read(&s->stopping)) {
             qemu_cond_wait(&s->q_cond, &s->q_lock);
         }
-        if (s->stopping) {
+        if (qatomic_read(&s->stopping)) {
             qemu_mutex_unlock(&s->q_lock);
             break;
         }
@@ -3441,7 +3449,7 @@ static void qntb_enqueue(QntbState *s, QntbMsg *m)
         qntb_fast_hold(p);
         held = true;
     }
-    while (c->q_bytes > QNTB_RX_LIMIT && !s->stopping) {
+    while (c->q_bytes > QNTB_RX_LIMIT && !qatomic_read(&s->stopping)) {
         qemu_cond_wait(&s->q_cond, &s->q_lock);
     }
     QSIMPLEQ_INSERT_TAIL(&s->queue, m, next);
