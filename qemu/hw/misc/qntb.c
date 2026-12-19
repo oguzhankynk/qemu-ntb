@@ -5291,14 +5291,14 @@ static void qntb_stop_threads(QntbState *s)
 
 /*
  * Remove a socket file left by an earlier run, but never a live socket of
- * another QEMU or a file that is not a socket.
+ * another QEMU or a file that is not a socket. Only a refused connection
+ * shows that nobody listens there.
  */
 static bool qntb_remove_stale_socket(const char *path, Error **errp)
 {
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     struct stat st;
-    int fd;
-    bool live;
+    int fd, err;
 
     if (lstat(path, &st) < 0) {
         return errno == ENOENT ? true :
@@ -5310,13 +5310,22 @@ static bool qntb_remove_stale_socket(const char *path, Error **errp)
     }
     pstrcpy(sa.sun_path, sizeof(sa.sun_path), path);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    /* EAGAIN: somebody listens, but its backlog is full */
-    live = fd >= 0 && (qntb_connect_fd(fd, &sa) == 0 || errno == EAGAIN);
-    if (fd >= 0) {
-        close(fd);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "qntb: socket");
+        return false;
     }
-    if (live) {
+    do {                /* with a timeout, a signal ends a connect() that waits */
+        err = qntb_connect_fd(fd, &sa) < 0 ? errno : 0;
+    } while (err == EINTR);
+    close(fd);
+    if (!err || err == EAGAIN) {
+        /* EAGAIN: somebody listens, but its backlog is full */
         error_setg(errp, "qntb: %s is in use by another process", path);
+        return false;
+    }
+    if (err != ECONNREFUSED && err != ENOENT) {
+        error_setg_errno(errp, err, "qntb: cannot tell whether %s is in use",
+                         path);
         return false;
     }
     unlink(path);
