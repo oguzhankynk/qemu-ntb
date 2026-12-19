@@ -277,6 +277,19 @@ it does next must come after the abandoned chunk. Then each VM clears BME with
 all channels busy, and every channel must work again. Run it with
 `FAST_MW=off` too: only then do the channels use their bounce buffers.
 
+`tests/f9-dmanet.sh` (three VMs or more) times the wait for DMA chunks in
+flight. The first VM runs with the test-only property `x-dma-no-deadline`, the
+others with `x-mute-calls`, so nothing but the bound of the wait itself ends
+it. Clearing BME must take one call deadline, with one chunk in flight on the
+last channel as well as with one on every channel to different peers, and a
+peer that two channels waited for is damped as for one miss. Run it with
+
+```sh
+M=$PWD/out/share/sync/mute
+QNTB_OPTS_A=x-dma-no-deadline=on QNTB_OPTS_B=x-mute-calls=$M \
+    QNTB_OPTS_C=x-mute-calls=$M scripts/run-fabric.sh 3 tests/f9-dmanet.sh
+```
+
 `tests/f2-msgorder.sh` checks that a message does not overtake the window
 writes before it: the sender fills 4 KiB with the round number and sends
 the number, and the receiver compares the window in its message interrupt.
