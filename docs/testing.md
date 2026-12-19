@@ -258,6 +258,15 @@ where the last VM, the end that connects, does the damping. Run it with
 `FAST_MW=off` too: only then can the first read show a status that is
 updated late.
 
+`tests/f9-dmareset.sh` (two to four VMs) stops DMA channels under load.
+`tests/kmod/qntb_dmaload` drives the channels through their registers, beside
+the driver, and watches the descriptors' status in memory. While three
+channels copy patterns to the peers and back, the fourth is stopped or reset
+in the middle of copies: after a BAR0 read it may write nothing more, and what
+it does next must come after the abandoned chunk. Then each VM clears BME with
+all channels busy, and every channel must work again. Run it with
+`FAST_MW=off` too: only then do the channels use their bounce buffers.
+
 `tests/f2-msgorder.sh` checks that a message does not overtake the window
 writes before it: the sender fills 4 KiB with the round number and sends
 the number, and the receiver compares the window in its message interrupt.
