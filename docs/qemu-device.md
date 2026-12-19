@@ -166,8 +166,9 @@ Measured with the test suite on a laptop (KVM, debug guest kernel); see
   later (memory hot-unplug), the old mapping stays until the window closes.
 - No guest IOMMU: DMA and window accesses go to guest physical addresses.
 - A BAR0 read is a barrier (SPEC §4): it waits, holding the BQL, until the
-  peer has applied what this end sent before, and a peer spad read waits for
-  the peer's answer. A peer that is stopped or overloaded holds the read
+  peer has applied what this end sent before and the chunks in flight of
+  stopped DMA channels are over, and a peer spad read then waits for the
+  peer's answer. A peer that is stopped or overloaded holds the read
   until the peer has been silent for 2 seconds or, if it still sends
   keepalives, until `call-timeout-ms`. In two-node mode that is 0 by
   default: a peer that sends keepalives but never answers holds the read

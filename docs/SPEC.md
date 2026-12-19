@@ -821,9 +821,11 @@ to shared memory visible with a memory barrier.
 - **BAR0 read latency (QEMU-internal device).** A BAR0 read waits, with the
   BQL held, for a SYNC with every peer that has a posted message of this
   end in flight (fabric mode: after a peer doorbell, every peer whose link
-  is up), and a `PEER_SPAD` read then for the selected peer's answer. Each
-  such call ends when it is answered, when the peer has sent nothing for
-  2 s, or at the call deadline `call-timeout-ms` (fabric mode default
+  is up), then for the chunk in flight of every stopped DMA channel (§9.6).
+  Every read does both, also an invalid access and a `PEER_SPAD` read; the
+  latter then also waits for the selected peer's answer, once per 32-bit
+  half. Each such call ends when it is answered, when the peer has sent
+  nothing for 2 s, or at the call deadline `call-timeout-ms` (fabric mode default
   2.5 s, measured from the start of the call, whatever the peer's
   keepalives say); past it the read completes (a `PEER_SPAD` read returns
   all ones) and the link to that peer goes down at once and is dropped;
@@ -835,23 +837,34 @@ to shared memory visible with a memory barrier.
   is 1 (§7.4).
   BME = 0 and a reset wait, with the BQL held, for the DMA chunks in
   flight (at most one per channel), whose calls have the same deadline; the
-  wait for all of them together is bounded by one deadline as well. Two-node mode has no deadline by
-  default (only the 2 s rule; a peer that sends keepalives but never
-  answers holds the read without bound). The calls of one read run one
-  after the other, so the worst case within one read is (the number of
-  stalled peers the read needs + 1) times the deadline: the `PEER_SPAD`
-  target can come back up, stalled, while the read still waits for
-  another peer. A peer that missed a deadline is taken back only after a
-  damping wait (1 s, doubled for every further connection that misses one,
-  up to 30 s; reset only by an answer in time; a restarted fabric peer,
-  which shows another instance id in `HELLO`, is taken back at once), and
-  the setup of its new session (`HELLO`,
-  `HELLO_ACK`, the first `STATE`, `GRANT`) needs no SYNC, so one mute peer
-  costs a read again only after that wait. The guest CPU often waits with interrupts
-  off (the driver's interrupt handler, hardirq clients such as
-  `ntb_pingpong`, the driver's `PEER_SEL` lock), and while one vCPU holds
-  the BQL, other vCPUs that access emulated devices wait too. With default
-  guest watchdog settings (hard lockup 10 s, soft lockup 20 s, RCU stall
+  wait for all of them together is bounded by one deadline as well. Two-node
+  mode has no deadline by default (only the 2 s rule; a peer that sends
+  keepalives but never answers holds the read without bound). The calls of
+  one read run one after the other, so the worst case within one read is
+  (the number of stalled peers the read needs + 1) times the deadline. This
+  holds for a `PEER_SPAD` read too:
+  - A peer that does not answer its SYNC is down from then on, so the
+    `PEER_SPAD` read does not ask it again. It costs a second deadline only
+    if its link comes back up, stalled, while the same read still waits for
+    another peer: the + 1.
+  - A chunk in flight started before the read and has its own deadline, so
+    the wait for the chunks is over one deadline after the read began. It
+    adds to the read only what the SYNCs have not taken already: the + 1 if
+    no SYNC was needed.
+  - A 64-bit `PEER_SPAD` read makes two calls. If the first is not answered,
+    the second is not made; if it is answered just in time and the second is
+    not, the read takes one deadline more.
+
+  A peer that missed a deadline is taken back only after a damping wait
+  (1 s, doubled for every further connection that misses one, up to 30 s;
+  reset only by an answer in time; a restarted fabric peer, which shows
+  another instance id in `HELLO`, is taken back at once), and the setup of
+  its new session (`HELLO`, `HELLO_ACK`, the first `STATE`, `GRANT`) needs
+  no SYNC, so one mute peer costs a read again only after that wait. The
+  guest CPU often waits with interrupts off (the driver's interrupt handler,
+  hardirq clients such as `ntb_pingpong`, the driver's `PEER_SEL` lock), and
+  while one vCPU holds the BQL, other vCPUs that access emulated devices
+  wait too. With default guest watchdog settings (hard lockup 10 s, soft lockup 20 s, RCU stall
   21 s) this is safe for one or two stalled peers. It is not safe with a
   `watchdog_thresh` of 1-2 s together with `hardlockup_panic`, with short
   expedited RCU stall timeouts, or with a deadline times stalled peers

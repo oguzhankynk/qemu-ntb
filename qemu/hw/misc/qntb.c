@@ -4901,9 +4901,13 @@ static bool qntb_bar0_valid(hwaddr addr, unsigned size)
 /*
  * PEER_SPAD read: a SPAD_RD call to that one peer (fabric: the one PEER_SEL
  * selects). All ones if it is down or does not answer in time. The
- * barrier SYNC that qntb_bar0_read() does first may wait for every peer
- * with a posted message in flight, and after a doorbell that is all of
- * them; each call has its own deadline (qntb_call_conn).
+ * barrier in qntb_bar0_read() comes first: a SYNC with every peer that has
+ * a posted message in flight (after a doorbell that is all of them), then
+ * the wait for the chunks of stopped DMA channels. Each call and that wait
+ * have their own deadline. A peer that missed one is down and is not asked
+ * again here, so it costs one deadline in the whole read; only a peer that
+ * answers late, but in time, can be waited for in the SYNC and in this call
+ * too (SPEC Annex A).
  */
 static uint32_t qntb_peer_spad_read(QntbState *s, uint32_t idx)
 {
@@ -4953,15 +4957,18 @@ static uint64_t qntb_bar0_read(void *opaque, hwaddr addr, unsigned size)
     if (qntb_gone(s)) {
         return ~0ULL;
     }
+    /* SPEC §4: every read is a barrier, whatever it reads */
     qntb_sync(s);
+    qemu_mutex_lock(&s->lock);
+    qntb_dma_barrier(s);
     if (!qntb_bar0_valid(addr, size)) {
-        qemu_mutex_lock(&s->lock);
         s->dev_status |= QNTB_DEV_BAD_ACCESS;
         qemu_mutex_unlock(&s->lock);
         return size >= 8 ? ~0ULL : (1ULL << (8 * size)) - 1;
     }
     if (addr + size > QNTB_REG_PEER_SPAD &&
         addr < QNTB_REG_PEER_SPAD + 4 * s->spads) {
+        qemu_mutex_unlock(&s->lock);
         /* PEER_SPAD is read from the peer, one 32-bit half at a time */
         for (unsigned i = 0; i < size; i += 4) {
             uint32_t off = addr + i, v;
@@ -4979,8 +4986,6 @@ static uint64_t qntb_bar0_read(void *opaque, hwaddr addr, unsigned size)
         return ret;
     }
     /* both halves under one lock: no change between them (SPEC §4) */
-    qemu_mutex_lock(&s->lock);
-    qntb_dma_barrier(s);
     for (unsigned i = 0; i < size; i += 4) {
         ret |= (uint64_t)qntb_reg_read(s, addr + i) << (8 * i);
     }
