@@ -1632,7 +1632,11 @@ static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
         }
     }
     qemu_mutex_lock(&s->lock);
-    /* all ones always come with PEER_DROP (SPEC §7.4), newer session or not */
+    /*
+     * Every call without an answer sets PEER_DROP (SPEC §7.4), newer session
+     * or not. All ones do not always come with it: a read that the target
+     * refused (SPEC §6.4) was answered, and the sender sets nothing.
+     */
     qntb_peer_dropped(p);
     if (!w.done || !w.conn) {
         /* no answer, or not sent; else its DISCONNECTED was applied */

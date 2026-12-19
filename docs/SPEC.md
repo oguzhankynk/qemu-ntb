@@ -306,8 +306,9 @@ guaranteed (§4: a later BAR0 read has returned) (`MUST`):
   link is `UP`), it sees the value it wrote or a value the peer wrote later
   (read-your-writes).
 - A `PEER_SPAD[k]` read returns the peer's `SPAD[k]`. If the local `UP = 0`,
-  it returns `0xFFFFFFFF` and sets `PEER_DROP`. Since `0xFFFFFFFF` can also
-  be a valid spad value, the driver checks the link state separately.
+  it returns `0xFFFFFFFF` and sets `PEER_DROP`; so does a read that the peer
+  does not answer, whatever `UP` reads by then (§7.4). Since `0xFFFFFFFF` can
+  also be a valid spad value, the driver checks the link state separately.
 - Spad writes raise no interrupt.
 - Spad values are kept when the link goes down; the driver clears them if
   needed.
@@ -420,6 +421,15 @@ When the sender's `UP = 0`, peer-directed operations:
 - writes are dropped,
 - reads return all ones at the access size,
 - the local `DEV_STATUS.PEER_DROP` is set.
+
+An implementation that asks the peer and gets no answer (the connection
+ended, or a timeout) handles the operation the same way: a read returns all
+ones and `PEER_DROP` is set, even if `UP` reads 1 because the peer is back
+already. This includes the exchange with the peer that a BAR0 read may need
+for its barrier (§4), so `PEER_DROP` can be set though no data was lost, for
+example while the peer exits normally. `PEER_DROP` is a diagnostic bit; all
+ones do not imply it either: an access that the target refuses (§6.4) is
+answered, and the sender sets nothing.
 
 In no case does the device raise an error interrupt or stop the VM.
 
@@ -814,6 +824,9 @@ to shared memory visible with a memory barrier.
   the same read already shows `UP = 0` for it and, in `MSG_STS`, the
   messages it did not acknowledge as not delivered. A call that can't be
   sent, because the connection has just ended, is handled the same way.
+  Every call without an answer sets `PEER_DROP`, the barrier SYNC too, and
+  also if a newer session with that peer is current by then and its `UP`
+  is 1 (§7.4).
   BME = 0 and a reset wait, with the BQL held, for a DMA chunk in flight,
   whose call has the same deadline. Two-node mode has no deadline by
   default (only the 2 s rule; a peer that sends keepalives but never

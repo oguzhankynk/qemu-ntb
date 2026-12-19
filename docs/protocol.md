@@ -204,4 +204,6 @@ once, not only when the connection has ended.
 A connection attempt gives up after 200 ms if the listener's backlog is full
 (a stopped process accepts nothing), and is repeated. In two-node mode the
 connecting end also waits 100 ms after a connection that ended before its
-`HELLO` was acknowledged.
+`HELLO` was acknowledged. The listening end does not depend on that: while
+it damps its peer and closes connections at once, it pauses 5 ms before
+each accept after a few closes in quick succession.
