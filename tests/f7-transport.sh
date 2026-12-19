@@ -10,6 +10,11 @@
 #   one other, PARTNER, leaves ntb_hw_qntb unloaded), then after the others
 #   have joined, then after they have left again. TEST_ARGS: PARTNER, default
 #   b (the two see each other as peer 0; with c the first VM sees peer 1).
+# Removing ntb_transport can use its context after it was freed: the link
+# event of its own ntb_link_disable() queues the cleanup work again after that
+# was cancelled (docs/UPSTREAM-NOTES.md, section 4). With a KASAN guest the run
+# therefore fails now and then, with ntb_transport_link_cleanup or the
+# workqueue in the report; that is the kernel's bug, not the device's.
 # It fails only if a module does not load or unload, if the links do not come
 # up, or (N = 2) if the network does not work. The harness fails the run on a
 # kernel BUG, WARNING, Oops or KASAN report.
