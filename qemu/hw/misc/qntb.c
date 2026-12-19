@@ -137,6 +137,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 #define QNTB_TX_LIMIT       (32 * MiB)      /* unsent bytes: peer is stuck */
 #define QNTB_RX_LIMIT       (16 * MiB)      /* unapplied bytes: stop reading */
 #define QNTB_DMA_FAST_CHUNK (1 * MiB)       /* DMA chunk through a mapping */
+#define QNTB_DMA_DELAY_MAX_MS 1000  /* x-dma-chunk-delay-ms */
 #define QNTB_MAX_RX_FDS     4
 #define QNTB_MAX_PORTS      8               /* fabric: ports per fabric */
 #define QNTB_MAX_PEERS      (QNTB_MAX_PORTS - 1)
@@ -666,6 +667,11 @@ struct QntbState {
      * deadline, so only the bound of qntb_dma_wait() ends a wait for it.
      */
     bool dma_no_deadline;
+    /*
+     * x-dma-chunk-delay-ms (test only): every DMA chunk rests that long
+     * before it writes, so that a missing wait for it can be seen.
+     */
+    uint32_t dma_chunk_delay_ms;
     QEMUTimer *evt_lag_timer;
     uint32_t evt_lag_bits;      /* lagged LINK_UP/LINK_DOWN not raised yet */
     int64_t evt_lag_due[2];     /* when each is due: [0] up, [1] down */
@@ -4050,6 +4056,18 @@ static bool qntb_dma_runnable(QntbDmaChan *c)
 }
 
 /*
+ * x-dma-chunk-delay-ms: rest before the chunk writes its data, in flight and
+ * without a lock. Who has to wait for the chunk then visibly does, or the
+ * data comes visibly late.
+ */
+static void qntb_dma_rest(QntbState *s)
+{
+    if (unlikely(s->dma_chunk_delay_ms)) {
+        g_usleep(s->dma_chunk_delay_ms * 1000);
+    }
+}
+
+/*
  * Under lock: process one chunk of channel @c. Drops the lock while the
  * data moves. Returns after the chunk, whatever happened.
  */
@@ -4140,6 +4158,7 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
          * Directly between local RAM and the peer's RAM. A revoke during the
          * copy sends the rest to the all-ones file, and gen tells us.
          */
+        qntb_dma_rest(s);
         if (src_mw ? !qntb_ram_rw(s, dst, fm->va + moff, chunk, true)
                    : !qntb_ram_rw(s, src, fm->va + moff, chunk, false)) {
             code = QNTB_DMA_ERR_LOCAL;
@@ -4159,6 +4178,7 @@ static void qntb_dma_step(QntbState *s, QntbDmaChan *c)
         code = QNTB_DMA_ERR_LOCAL;
     }
     if (code == QNTB_OK && !fast) {
+        qntb_dma_rest(s);
         if (dst_mw) {
             QntbMwOp op = { .accept = tag, .mw = d->dst_mw, .len = chunk,
                             .off = dst };
@@ -5328,6 +5348,7 @@ static bool qntb_check_config(QntbState *s, Error **errp)
         s->db_vectors < 1 || s->db_vectors > 32 ||
         s->db_vectors > s->doorbells || s->msix_spare > 32 ||
         s->dma_channels > QNTB_MAX_DMA_CHANS ||
+        s->dma_chunk_delay_ms > QNTB_DMA_DELAY_MAX_MS ||
         1 + s->db_vectors + qntb_n_spare(s) > QNTB_MSIX_MAX_VECTORS) {
         error_setg(errp, "qntb: parameter out of range (see SPEC §11)");
         return false;
@@ -5722,6 +5743,8 @@ static const Property qntb_properties[] = {
     /* -1: the mode's default (fabric 2500 ms, two-node none) */
     DEFINE_PROP_INT32("call-timeout-ms", QntbState, call_timeout_prop, -1),
     DEFINE_PROP_STRING("x-mute-calls", QntbState, mute_path),
+    DEFINE_PROP_UINT32("x-dma-chunk-delay-ms", QntbState, dma_chunk_delay_ms,
+                       0),
     DEFINE_PROP_BOOL("x-dma-no-deadline", QntbState, dma_no_deadline, false),
 };
 
