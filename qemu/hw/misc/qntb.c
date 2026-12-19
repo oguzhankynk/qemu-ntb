@@ -661,6 +661,11 @@ struct QntbState {
      * chunk's wait.
      */
     char *mute_path;
+    /*
+     * x-dma-no-deadline (test only): a DMA chunk's MW_WR call has no
+     * deadline, so only the bound of qntb_dma_wait() ends a wait for it.
+     */
+    bool dma_no_deadline;
     QEMUTimer *evt_lag_timer;
     uint32_t evt_lag_bits;      /* lagged LINK_UP/LINK_DOWN not raised yet */
     int64_t evt_lag_due[2];     /* when each is due: [0] up, [1] down */
@@ -1575,8 +1580,10 @@ static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
     QntbState *s = p->s;
     QntbWaiter w = { .buf = out, .len = olen };
     int64_t start = qntb_now_ms();
-    int64_t deadline = s->call_timeout_ms ? start + s->call_timeout_ms
-                                          : INT64_MAX;
+    /* only DMA chunks make MW_WR calls; a vCPU's MW_WR is posted */
+    bool bounded = s->call_timeout_ms &&
+                   !(s->dma_no_deadline && type == QNTB_MSG_MW_WR);
+    int64_t deadline = bounded ? start + s->call_timeout_ms : INT64_MAX;
     bool late = false;
 
     qemu_mutex_lock(&s->resp_lock);
@@ -5681,6 +5688,7 @@ static const Property qntb_properties[] = {
     /* -1: the mode's default (fabric 2500 ms, two-node none) */
     DEFINE_PROP_INT32("call-timeout-ms", QntbState, call_timeout_prop, -1),
     DEFINE_PROP_STRING("x-mute-calls", QntbState, mute_path),
+    DEFINE_PROP_BOOL("x-dma-no-deadline", QntbState, dma_no_deadline, false),
 };
 
 static void qntb_class_init(ObjectClass *oc, const void *data)
