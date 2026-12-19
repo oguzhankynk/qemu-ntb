@@ -233,6 +233,17 @@ more than two deadlines. With `TEST_ARGS=kill` the VM is killed while three
 channels copy to it: each must end within a second, and copies work after it
 has started again. Run both with `FAST_MW=off` too.
 
+`tests/f7-transport.sh` records what the stock `ntb_transport` and
+`ntb_netdev` do on a fabric. They are made for one peer. With two ports that
+is what they get, and the test requires a working network. With more ports,
+`ntb_transport` only warns ("Multi-port NTB devices unsupported"), talks to
+peer index 0 and takes the link for up when the mask `ntb_link_is_up()`
+returns is exactly 1. So two ports work while no other port is up and each is
+the other's peer 0 (a and b, but not a and c); once a third port joins, the
+network goes down on all of them, and it comes back when that port leaves. The
+test logs this as `INFO` and fails only on a kernel bug or if a module does
+not load or unload. `TEST_ARGS=c` starts with the first and third VM.
+
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
 muted, its device answers no SYNC, SPAD_RD, MW_RD, acked MW_WR or MSG_WR but keeps
