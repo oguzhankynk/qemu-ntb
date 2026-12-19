@@ -147,6 +147,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(QntbState, QNTB)
 /* after a missed call deadline: re-bind that peer only after this, doubled */
 #define QNTB_REBIND_MS      1000
 #define QNTB_REBIND_MAX_MS  30000
+/* two-node listener while damping: after this many quick closes, pause */
+#define QNTB_QUICK_CLOSES   3
+#define QNTB_QUICK_MS       50              /* quick: this soon after the last */
+#define QNTB_CLOSE_PAUSE_MS 5
 #define QNTB_CALL_DEADLINE_MIN 100
 
 /* ---- wire protocol ------------------------------------------------------ */
@@ -3770,28 +3774,44 @@ static void qntb_conn_run(QntbConn *c)
  * Two-node mode, damping: wait until the peer may be bound again. The
  * listening end goes on accepting and closes the connection at once: one
  * that waited in the backlog would look alive to the peer, and each of its
- * BAR0 reads would wait for a SYNC on it.
+ * BAR0 reads would wait for a SYNC on it. A peer that connects again at once
+ * (ours pauses, qntb_link_two_node) must not keep both ends busy: after a few
+ * closes in quick succession, pause before each further accept, too briefly
+ * to delay a read or the end of this thread noticeably.
  */
 static void qntb_rebind_wait(QntbState *s, QntbPeer *p)
 {
-    int64_t left;
+    int64_t left, last = 0;
+    unsigned quick = 0;
 
     while (!qatomic_read(&s->stopping) && (left = qntb_rebind_left(p)) > 0) {
         struct pollfd pfd = { .fd = s->listen_fd, .events = POLLIN };
+        int fd, r;
 
-        int fd = -1;
-
-        if (s->server) {
-            if (poll(&pfd, 1, MIN(left, 100)) == 0) {
-                continue;
-            }
-            fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (!s->server) {
+            g_usleep(MIN(left, 100) * 1000);
+            continue;
         }
-        if (fd >= 0) {
-            close(fd);
-        } else {
+        r = poll(&pfd, 1, MIN(left, 100));
+        if (r < 0 && errno != EINTR) {
             g_usleep(MIN(left, 100) * 1000);
         }
+        if (r <= 0) {
+            continue;
+        }
+        fd = accept4(s->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (!qatomic_read(&s->stopping)) {
+                g_usleep(MIN(left, 100) * 1000);
+            }
+            continue;
+        }
+        close(fd);
+        quick = qntb_now_ms() - last < QNTB_QUICK_MS ? quick + 1 : 0;
+        if (quick >= QNTB_QUICK_CLOSES) {
+            g_usleep(QNTB_CLOSE_PAUSE_MS * 1000);
+        }
+        last = qntb_now_ms();
     }
 }
 
