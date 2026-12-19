@@ -468,6 +468,7 @@ struct QntbConn {
     /* handshake, under s->lock */
     bool got_hello, got_ack;
     bool charged;               /* a missed deadline on it was damped */
+    bool dma_gave_up;           /* qntb_dma_wait dropped it */
     bool hello_sent;            /* our HELLO went out (apply thread only) */
     bool hello_rx;              /* fabric: a HELLO was read (rx thread only) */
     int rx_fds[QNTB_MAX_RX_FDS];    /* received fds, rx thread only */
@@ -4222,41 +4223,75 @@ static void *qntb_dma_thread(void *opaque)
 }
 
 /*
- * Under lock, with the BQL held: wait until the chunk channel @c has in
- * flight is over (@any) or, if not @any, until no chunk of a stopped
- * channel is moving. The chunk's call ends at its deadline; as a safety
- * net the wait itself is bounded by call-timeout-ms too, and then handles
- * the connection the chunk's call is on as one that missed its deadline
- * (the call fails at once).
- * With call-timeout-ms 0 (the two-node default) the wait has no bound.
+ * Under lock: must a wait for the DMA chunks in flight wait for channel @c?
+ * @any: for every chunk; otherwise for the chunk of a stopped channel (gen
+ * moves on stop, reset and error, even if the channel runs again since).
  */
-static void qntb_dma_wait(QntbState *s, QntbDmaChan *c, bool any)
+static bool qntb_dma_pending(QntbState *s, QntbDmaChan *c, bool any)
+{
+    return c->inflight &&
+           (any || c->inflight_gen != c->gen || !qntb_bme(s));
+}
+
+/*
+ * Under lock, past the deadline of qntb_dma_wait(): handle the connection
+ * that the chunk of channel @c waits on as one that missed its deadline. The
+ * chunk's call fails as soon as the connection has ended. Several channels
+ * may wait on one connection.
+ */
+static void qntb_dma_give_up(QntbState *s, QntbDmaChan *c)
+{
+    QntbConn *conn = c->inflight_conn;      /* valid while in flight */
+    g_autofree char *who = NULL;
+
+    if (!conn || conn->dma_gave_up) {
+        return;         /* a copy between mapped RAM ends by itself */
+    }
+    conn->dma_gave_up = true;
+    who = s->fabric ? g_strdup_printf(" port %u", conn->peer->port) : NULL;
+    qntb_log(s, QNTB_LOG_ERROR, "qntb: a DMA chunk to the peer%s did not end "
+             "within call-timeout-ms (%u ms), dropping the link", who ?: "",
+             s->call_timeout_ms);
+    qntb_call_failed(conn->peer, conn, true);
+    qntb_conn_drop(conn);
+}
+
+/*
+ * Under lock, with the BQL held: wait until no chunk of any channel is
+ * moving (@any) or, if not @any, none of a stopped channel. Every chunk's
+ * call ends at its deadline; as a safety net the wait itself is bounded by
+ * call-timeout-ms too. That is one deadline for all channels together: the
+ * chunks in flight run at the same time, and no stopped channel starts a
+ * new one meanwhile. With call-timeout-ms 0 (the two-node default) the wait
+ * has no bound.
+ */
+static void qntb_dma_wait(QntbState *s, bool any)
 {
     int64_t deadline = qntb_now_ms() + s->call_timeout_ms;
-    bool dropped = false;
 
-    /* gen moves on stop, reset and error, even if re-enabled since */
-    while (c->inflight &&
-           (any || c->inflight_gen != c->gen || !qntb_bme(s))) {
+    for (;;) {
         int64_t left = deadline - qntb_now_ms();
+        bool busy = false;
 
-        if (!s->call_timeout_ms) {
-            qemu_cond_wait(&s->dma_cond, &s->lock);
-            continue;
-        }
-        if (left <= 0 && !dropped) {
-            QntbConn *conn = c->inflight_conn;  /* valid while in flight */
+        for (unsigned i = 0; i < s->dma_channels; i++) {
+            QntbDmaChan *c = &s->dma[i];
 
-            dropped = true;
-            if (conn) {
-                qntb_log(s, QNTB_LOG_ERROR, "qntb: a DMA chunk to the peer "
-                         "did not end within call-timeout-ms (%u ms), "
-                         "dropping the link", s->call_timeout_ms);
-                qntb_call_failed(conn->peer, conn, true);
-                qntb_conn_drop(conn);
+            if (!qntb_dma_pending(s, c, any)) {
+                continue;
+            }
+            busy = true;
+            if (s->call_timeout_ms && left <= 0) {
+                qntb_dma_give_up(s, c);
             }
         }
-        qemu_cond_timedwait(&s->dma_cond, &s->lock, left > 0 ? left : 100);
+        if (!busy) {
+            return;
+        }
+        if (!s->call_timeout_ms) {
+            qemu_cond_wait(&s->dma_cond, &s->lock);
+        } else {
+            qemu_cond_timedwait(&s->dma_cond, &s->lock, left > 0 ? left : 100);
+        }
     }
 }
 
@@ -4267,9 +4302,7 @@ static void qntb_dma_wait(QntbState *s, QntbDmaChan *c, bool any)
  */
 static void qntb_dma_barrier(QntbState *s)
 {
-    for (unsigned i = 0; i < s->dma_channels; i++) {
-        qntb_dma_wait(s, &s->dma[i], false);
-    }
+    qntb_dma_wait(s, false);
 }
 
 static void qntb_dma_chan_reset(QntbDmaChan *c)
@@ -5132,9 +5165,7 @@ static void qntb_reset(DeviceState *dev)
     }
     qemu_cond_broadcast(&s->dma_cond);
     /* function reset: no DMA chunk may still be moving afterwards */
-    for (unsigned i = 0; i < s->dma_channels; i++) {
-        qntb_dma_wait(s, &s->dma[i], true);
-    }
+    qntb_dma_wait(s, true);
     qemu_mutex_unlock(&s->lock);
     /*
      * Order: the inbound translations were cleared first (reset_bar0), so
