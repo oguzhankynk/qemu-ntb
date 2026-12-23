@@ -1,6 +1,8 @@
 # Link protocol
 
-This is the protocol between two `qntb` devices (`qemu/hw/misc/qntb.c`).
+This is the protocol between two `qntb` devices (`qemu/hw/misc/qntb.c`). A
+fabric uses it between every two ports; what is different there is in
+[Fabric mode](#fabric-mode).
 You need it only to write another implementation of an end, for example in
 a different emulator. It is not visible to guests and may change between
 versions; `HELLO` carries the version.
@@ -27,7 +29,7 @@ struct hdr { uint32_t type; uint32_t len; };
 | 3 | `STATE` | enable, accept, held | — |
 | 4 | `SPAD_WR` | accept, idx, val | — |
 | 5 | `DB_SET` | accept, pad, bits (u64) | — |
-| 6 | `MW_WR` | id, accept, mw, len, off (u64), then `len` data bytes | `RESP` if id ≠ 0 |
+| 6 | `MW_WR` | id, accept, mw, len, off (u64), then `len` data bytes | `RESP` if id ≠ 0 (DMA); a store by the guest has id 0 |
 | 7 | `MW_RD` | id, accept, mw, len, off (u64) | `RESP` with `len` bytes |
 | 8 | `SPAD_RD` | id, idx | `RESP` with 4 bytes |
 | 9 | `SYNC` | id | `RESP` |
@@ -81,6 +83,8 @@ an MSI-X entry raises that vector instead.
 
 `RESP.code` is 0 on success, 3 if the window refused the access, and 4 if
 the link or acceptance check failed. A refused read returns all ones.
+`SPAD_RD` and `SYNC` carry no acceptance number and are always answered; the
+sender checks that the link is up before it sends a `SPAD_RD`.
 
 ## Mapped windows
 
@@ -112,7 +116,19 @@ applied everything the peer sent before the `RESP`.
 
 A fabric device (`fabric=`, `port=`, `ports=`) has one connection to every
 other port. Port p listens on `<dir>/port<p>.sock`, connects to every lower
-port and accepts the higher ones.
+port and accepts the higher ones. It holds a lock on `<dir>/port<p>.lock`, so
+that a second device cannot take the same port.
+
+Everything above holds for each connection on its own: `STATE`, acceptance
+number, order, `PING`. The differences:
+
+- `mw` in `MW_WR`, `MW_RD`, `GRANT` and `REVOKE` is the outbound window index
+  o < K of the port that sends the data (SPEC §14.4). It selects the inbound
+  slot o which the target has for that port. A `GRANT` or `REVOKE` therefore
+  names the window by the index of the port that receives it.
+- `DB_SET` goes to every port whose link is up, `SPAD_WR` and `SPAD_RD` to the
+  one that `PEER_SEL` names.
+- `HELLO` has version 3, and there are message registers.
 
 ### HELLO v3
 
@@ -195,7 +211,7 @@ meanwhile accepts connections and closes them at once.
 
 ## Liveness
 
-Each end sends `PING` every 500 ms. An end that has received nothing for
+An end that has sent nothing for 500 ms sends `PING`. An end that has received nothing for
 2 seconds closes the connection and reports the peer as gone. A request
 that gets no answer in that time also closes the connection. An end whose
 request fails (no answer, or not sent) takes its link to that peer down at
