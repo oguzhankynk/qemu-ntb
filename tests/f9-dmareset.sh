@@ -4,13 +4,16 @@
 # and drives its channels itself (tests/kmod/qntb_dmaload).
 # - abort: three channels copy patterns to the peers and back, comparing
 #   them, while the fourth is stopped (CTRL = 0) or reset in the middle of
-#   copies from a window, until 200 copies were cut off: after a BAR0 read nothing may be
-#   written any more, and without one, the next descriptor of the channel must
-#   come after the abandoned chunk. The load must go on undisturbed, with
-#   correct data. Channel 0 first, then channel 3.
+#   copies from a window, until 200 copies were cut off: after a BAR0 read
+#   nothing may be written any more, and without one, the next descriptor of
+#   the channel must come after the abandoned chunk. The load must go on
+#   undisturbed, with correct data. Channel 0 first, then channel 3, with a
+#   read of MAGIC; then again with the other reads that must do as well:
+#   PEER_SPAD (also with no peer selected, in fabric mode) and an invalid
+#   (8-bit) access.
 # - bme: one VM after the other (its own BME = 0 also refuses the peers' DMA)
-#   clears BME while all its channels copy, until 200 were cut off: when the config write
-#   is done nothing may be written any more, by any channel.
+#   clears BME while all its channels copy, until 200 were cut off: when the
+#   config write is done nothing may be written any more, by any channel.
 #   (The write outlasts a chunk on most hosts, so this would rarely notice a
 #   device that does not wait; f9-dmanet times that wait.)
 # - Then every channel works again, to every peer, with a data check.
@@ -59,30 +62,35 @@ barrier up
 # field <line> <name>: the word after <name>
 field() { echo "$1" | awk -v n="$2" '{ for (i = 1; i < NF; i++) if ($i == n) { print $(i + 1); exit } }'; }
 
-# ---- abort under load: low window o reaches pidx o. <channel to stop>
+# ---- abort under load: low window o reaches pidx o. <channel to stop> <read>
+READS="MAGIC PEER_SPAD PEER_SPAD-of-no-peer 8-bit"
 abort_on() {
+    W="abort $1, $(echo $READS | cut -d' ' -f$(($2 + 1)))"
     for c in 0 1 2 3; do
         [ $c = $1 ] || cmd start $c $((c % NP)) $((1048576 + c * 262144)) 262144 0
     done
-    cmd abort $1 0 0 $LEN 200
+    cmd abort $1 0 0 $LEN 200 $2
     for c in 0 1 2 3; do
         [ $c = $1 ] && continue
         s=$(line "ch $c"); r=$(field "$s" rounds)
-        case "$s" in *" run "*) ;; *) fail "abort $1: the load on channel $c ended: $s"; continue ;; esac
-        [ "$(field "$s" bad)" = 0 ] && [ "$r" -ge 10 ] && pass "abort $1: channel $c copied on, $r rounds, data correct" ||
-            fail "abort $1: the load on channel $c: $s"
+        case "$s" in *" run "*) ;; *) fail "$W: the load on channel $c ended: $s"; continue ;; esac
+        [ "$(field "$s" bad)" = 0 ] && [ "$r" -ge 10 ] && pass "$W: channel $c copied on, $r rounds, data correct" ||
+            fail "$W: the load on channel $c: $s"
     done
     s=$(line abort); cut=$(field "$s" cut)
     [ "$(field "$s" fail)" = 0 ] && [ "$cut" -ge 200 ] &&
-        pass "abort $1: $(field "$s" abort) rounds, $cut copies cut off" || fail "abort $1: $s"
-    [ "$(field "$s" late)" = 0 ] && pass "abort $1: nothing written after the BAR0 read" ||
-        fail "abort $1: written after the BAR0 read in $(field "$s" late) rounds"
-    [ "$(field "$s" order)" = 0 ] && pass "abort $1: the next copy came after the abandoned chunk" ||
-        fail "abort $1: the abandoned chunk overwrote the next copy in $(field "$s" order) rounds"
+        pass "$W: $(field "$s" abort) rounds, $cut copies cut off" || fail "$W: $s"
+    [ "$(field "$s" late)" = 0 ] && pass "$W: nothing written after the BAR0 read" ||
+        fail "$W: written after the BAR0 read in $(field "$s" late) rounds"
+    [ "$(field "$s" order)" = 0 ] && pass "$W: the next copy came after the abandoned chunk" ||
+        fail "$W: the abandoned chunk overwrote the next copy in $(field "$s" order) rounds"
     for c in 0 1 2 3; do [ $c = $1 ] || cmd stop $c; done
 }
-abort_on 0
-abort_on 3
+abort_on 0 0
+abort_on 3 0
+abort_on 0 1
+abort_on 3 2
+abort_on 0 3
 barrier aborted
 
 # ---- BME = 0 with every channel busy, one VM at a time
