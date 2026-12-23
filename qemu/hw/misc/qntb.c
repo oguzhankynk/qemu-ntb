@@ -46,7 +46,8 @@
  * peer, and the link then counts as lost (SPEC Annex A). A call made with
  * the BQL held (vCPU, main loop) also ends call-timeout-ms after it started,
  * whatever the peer's keepalives say. N stalled peers hold a BAR access at
- * most N + 1 times that long (SPEC Annex A).
+ * most N + 1 times that long, a 64-bit PEER_SPAD read (two calls) once more
+ * (SPEC Annex A).
  *
  * Barrier rule (SPEC §4): every BAR0 read first does a SYNC round trip with
  * the peer. When the reply arrives, the peer has applied everything this
@@ -1558,6 +1559,9 @@ static uint32_t qntb_peer_code(uint32_t code)
                                                        : QNTB_DMA_ERR_LINK;
 }
 
+/* set in the DMA threads (qntb_dma_thread) */
+static __thread bool qntb_in_dma_thread;
+
 /*
  * Request/reply to @p on connection @c (NULL: none, the call fails at once).
  * @req starts with a QntbCall whose id is filled in here. Must not be
@@ -1579,9 +1583,6 @@ static uint32_t qntb_peer_code(uint32_t code)
  * connection is dropped as above. Calls are made one after the other, so
  * a BAR access that needs k stalled peers can take k times the deadline.
  */
-/* set in the DMA threads (qntb_dma_thread) */
-static __thread bool qntb_in_dma_thread;
-
 static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
                            void *req, size_t rlen, const void *data,
                            size_t dlen, void *out, uint32_t olen,
