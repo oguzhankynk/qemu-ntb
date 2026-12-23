@@ -21,6 +21,8 @@ gcc -O2 -static -Wall -Wextra -o "$ROOT/tests/tools/tcpblast" "$ROOT/tests/tools
 #   pair:   two VMs (scripts/run-pair.sh)
 #   single: both ends in one VM, loopback (scripts/run-single.sh)
 #   fabric:<N>: N VMs (scripts/run-fabric.sh), also TWO_NODE=1 with N = 2
+# f9-unplug-mw is always without fast-mw: a store through the mapping does not
+# reach the device, so only the message path can hit it after its removal.
 CASES=(
     "p2-basic|pair|tests/p2-basic.sh|"
     "p2-pingpong|pair|tests/p2-pingpong.sh|"
@@ -39,7 +41,7 @@ CASES=(
     "p7-link-holdoff|single|tests/p5-selftest.sh|TIMEOUT=600 QNTB_OPTS_END2=link-dwell-ms=110|-device qntb,.*link-dwell-ms=110"
     "f9-dmareset|fabric:3|tests/f9-dmareset.sh|"
     "f9-unplug-bar0|fabric:3|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 SMP=4 TEST_ARGS=healthy,busy,bar0w"
-    "f9-unplug-mw|fabric:2|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 SMP=4 TWO_NODE=1 QNTB_OPTS=call-timeout-ms=1000 TEST_ARGS=healthy,busy,mww"
+    "f9-unplug-mw|fabric:2|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 SMP=4 TWO_NODE=1 FAST_MW=off QNTB_OPTS=call-timeout-ms=1000 TEST_ARGS=healthy,busy,mww"
     "f9-unplug-slow|fabric:3|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 QNTB_OPTS_A=x-dma-chunk-delay-ms=3|-device qntb,.*x-dma-chunk-delay-ms=3"
     "f9-fnreset-slow|fabric:2|tests/f9-dmafnreset.sh|ROOT_PORT=1 QNTB_OPTS_A=x-dma-chunk-delay-ms=3|-device qntb,.*x-dma-chunk-delay-ms=3"
     "f9-sysreset-slow|fabric:2|tests/f9-dmasysreset.sh|QMP=1 QNTB_OPTS_A=x-dma-chunk-delay-ms=30|-device qntb,.*x-dma-chunk-delay-ms=30"
