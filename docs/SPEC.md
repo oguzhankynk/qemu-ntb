@@ -1,16 +1,19 @@
 # qntb: virtual PCIe NTB device specification
 
-Version: **0.3 (draft)**
+Version: **0.3 (draft)**; fabric mode (§14): **0.4 (draft)**
 
 This document defines the guest-visible behaviour of **qntb**, a device that
 connects two virtual machines: PCI identity, BAR layout, registers,
-interrupts, link state machine and DMA engine. It is the common source for
-two implementations:
+interrupts, link state machine and DMA engine. §14 defines **fabric mode**, in
+which one device has up to seven peers; §1 to §13 describe the two-node device
+and hold in fabric mode too, except where §14 says otherwise. This is the
+common source for two implementations:
 
 1. `ntbd`: a prototype based on libvfio-user (outside QEMU, over vfio-user;
    one process serves both ends).
 2. `qntb`, a QEMU-internal device (`qemu/hw/misc/qntb.c`); two QEMU
-   processes are connected by a UNIX socket (`docs/protocol.md`).
+   processes are connected by a UNIX socket (`docs/protocol.md`). Fabric mode
+   exists only here.
 
 The transport between the two ends (socket protocol, memory sharing) is out
 of the scope of this document, but the guarantees the transport must provide
@@ -69,7 +72,7 @@ rule. The check is done by the **end that owns the memory** (the target).
 | Field | Value |
 |---|---|
 | Vendor ID | `0x1af4` |
-| Device ID | `0x10f0` (QEMU `docs/specs/pci-ids.rst`: for experimental use, unregistered). An official ID must be obtained before upstreaming. Note: Linux `virtio-pci` probes every device with vendor 0x1af4 and rejects this ID; harmless. |
+| Device ID | `0x10f0`; fabric mode `0x10f1` (§14.1) (QEMU `docs/specs/pci-ids.rst`: for experimental use, unregistered). An official ID must be obtained before upstreaming. Note: Linux `virtio-pci` probes every device with vendor 0x1af4 and rejects this ID; harmless. |
 | Revision ID | `0x00` (0.x versions) |
 | Class code | `0x068000` (bridge, other; same as Intel NTB) |
 | Subsystem vendor / ID | `0x1af4` / `0x1100` |
@@ -151,7 +154,7 @@ barrier is needed the driver does this read (§10.4). The recommended read is
 | Offset | Name | Type | Reset | Description |
 |---|---|---|---|---|
 | 0x000 | `MAGIC` | RO | `0x42544E51` | "QNTB" (LE) |
-| 0x004 | `VERSION` | RO | `0x00000003` | `major << 16 | minor`; this document is 0.3 |
+| 0x004 | `VERSION` | RO | `0x00000003` | `major << 16 | minor`: 0.3; fabric mode 0.4 (`0x00000004`) |
 | 0x008 | `FEATURES` | RO | §4.2 | |
 | 0x00C | `DEV_STATUS` | W1C | 0 | bit0 `BAD_ACCESS`; bit1 `PEER_DROP` (§7.4) |
 | 0x010 | `LINK_CTRL` | RW | 0 | bit0 `ENABLE` (§6) |
@@ -159,7 +162,7 @@ barrier is needed the driver does this read (§10.4). The recommended read is
 | 0x018 | `EVENT_STATUS` | W1C | 0 | bit0 `LINK_UP`; bit1 `LINK_DOWN`; bit2 `DMA_DONE`; bit3 `DMA_ERR` (§5.4) |
 | 0x01C | `EVENT_MASK` | RW | `0x0000000F` | Same bits as `EVENT_STATUS`; 1 = masked |
 | 0x020 | `RESET` | WO | | Writing the 32-bit integer `0x52535421` resets the BAR0 state (§8). Other values are ignored. |
-| 0x024 | `LINK_GEN` | RO | — | 32-bit counter, incremented on every change of `UP` (wraps). Zero only when the device is created; no reset clears it. |
+| 0x024 | `LINK_GEN` | RO | — | 32-bit counter, incremented on every change of `UP` (wraps). Zero, with `UP = 0`, only when the device is created; no reset clears it. An odd value therefore means `UP = 1`. |
 | 0x040 | `DB_VALID_LO/HI` | RO | | Valid doorbell bits: the low `db_count` bits |
 | 0x048 | `DB_STATUS_LO/HI` | W1C | 0 | Local doorbell status bits |
 | 0x050 | `DB_MASK_LO/HI` | RO | `DB_VALID` | Local doorbell mask (1 = masked) |
@@ -176,7 +179,7 @@ barrier is needed the driver does this read (§10.4). The recommended read is
 | 0x200 + 0x40·c | `DMA[c]` block | | | §9.2, c < `DMA_CHAN_COUNT` |
 | 0x400 + 4·k | `SPAD[k]` | RW | 0 | Local spad k, k < `n_spad` |
 | 0x600 + 4·k | `PEER_SPAD[k]` | RW | | The peer's `SPAD[k]` (§6.3), k < `n_spad` |
-| 0x800–0x3FFF | | | | Reserved |
+| 0x800–0x3FFF | | | | Reserved; fabric mode: §14.2 |
 
 Bits outside `DB_VALID` are ignored in writes to the `DB_*` registers. For
 `k ≥ n_spad`, `SPAD[k]`/`PEER_SPAD[k]` are reserved offsets.
@@ -191,8 +194,9 @@ Bits outside `DB_VALID` are ignored in writes to the `DB_*` registers. For
 | 0 | `SPAD` | Scratchpads present (always 1 in 0.x) |
 | 1 | `PEER_SPAD_READ` | `PEER_SPAD` is readable (always 1 in 0.x) |
 | 2 | `DMA` | `DMA_CHAN_COUNT ≥ 1` |
-| 3 | `MSG` | Reserved, 0 (no message registers) |
+| 3 | `MSG` | Message registers present (§14.6). Fabric mode only, 0 otherwise |
 | 4 | `MSI_FWD` | Inbound MSI forwarding present (§7.3). Needed for `ntb_msi`. |
+| 5 | `FABRIC` | Fabric mode (§14); 0 in two-node mode |
 
 A driver ignores bits it does not know (`MUST`). The device does not change
 the meaning of existing bits unless `VERSION.major` changes.
@@ -566,6 +570,12 @@ resets the channel with `CTRL.RESET` (§9.6).
 | 7 | `BME = 0` |
 | 8 | Invalid ring configuration (when `ENABLE` is written) |
 
+A link that is lost, or a window that is closed, while a chunk is moving may be
+reported as error 3 or as error 4 (`MAY`): an implementation that copies
+through a mapping of the peer's memory notices first that the mapping has gone,
+and only then why. A driver treats both as "the peer was not reachable" and
+reads the link state if it needs to know more.
+
 ### 9.6 Channel control
 
 - Writing `CTRL.ENABLE = 1`: if `RING_BASE` is not 64-byte aligned,
@@ -715,8 +725,8 @@ come up (`MUST`).
 
 ## 12. Deliberately out of scope (0.x)
 
-- Message registers.
-- More than two ends, multi-port topologies.
+- Message registers and more than two ends in two-node mode; fabric mode (§14)
+  has both. Multicast windows, in either mode.
 - Outbound translation (`peer_mw_set_trans`), `peer_db_addr`.
 - INTx and MSI (MSI-X only).
 - Live migration: implementations block migration (`MUST`). (Known
@@ -772,6 +782,242 @@ shared memory mapping for MWs), it must not break these guarantees (`MUST`).
 Before sending a control message, the implementation makes its earlier writes
 to shared memory visible with a memory barrier.
 
+## 14. Fabric mode (VERSION 0.4)
+
+### 14.1 Model
+
+A **fabric** has N **ports**, 2 ≤ N ≤ 8, numbered 0 to N − 1. Each port is one
+PCI function in its own VM, and sees the other N − 1 ports as its **peers**,
+like the ports of an NTB switch. A device is in fabric mode or in two-node mode
+from its creation on; the guest cannot change it.
+
+A device in fabric mode has PCI device ID `0x10f1`, `VERSION` 0.4 and
+`FEATURES.FABRIC = 1`. A driver that knows only the two-node device therefore
+never binds to it.
+
+A peer is named by its **peer index** (pidx, 0 to N − 2): the rank of its port
+among the ports other than one's own. At port p, the peer with port q has
+pidx `q` if `q < p`, and `q − 1` otherwise. The same port has different indexes
+at different ports. In every mask register below, bit i belongs to pidx i.
+
+K = 2 (N − 1) is the number of outbound windows (§14.4).
+
+What is per peer and what is shared:
+
+| Per peer | Shared by all peers |
+|---|---|
+| `UP`, `PEER_PRESENT`, `PEER_ENABLED`, `CFG_MISMATCH`, link hold-off | `LINK_CTRL.ENABLE`, interrupt vectors |
+| K inbound window slots | `DB_STATUS`, `DB_MASK` |
+| 2 of the K outbound windows | `SPAD[k]` |
+| ordering (§14.8) | message registers, DMA channels |
+
+### 14.2 Registers
+
+These registers exist only in fabric mode. Access sizes and types are those of
+§4. Offsets not listed are reserved.
+
+| Offset | Name | Type | Reset | Description |
+|---|---|---|---|---|
+| 0x800 | `PORT` | RO | | Own port |
+| 0x804 | `PEER_SEL` | RW | 0 | The pidx that `PEER_SPAD` reaches (§14.5). A write of a value ≥ `PEER_COUNT` is ignored |
+| 0x808 | `PORTS` | RO | | N |
+| 0x80C | `PEER_COUNT` | RO | | N − 1 |
+| 0x810 | `LINK_UP_MASK` | RO | — | Peers with `UP = 1` |
+| 0x814 | `PRESENT_MASK` | RO | — | Peers with `PEER_PRESENT = 1` |
+| 0x818 | `ENABLED_MASK` | RO | — | Peers with `PEER_ENABLED = 1` |
+| 0x81C | `MISMATCH_MASK` | RO | — | Peers with `CFG_MISMATCH = 1` |
+| 0x820 | `PEER_LINK_CHG` | W1C | 0 | Peers whose `UP` has changed |
+| 0x824 | `PEER_DROP_MASK` | W1C | 0 | Peers for which `DEV_STATUS.PEER_DROP` was set (§14.7) |
+| 0x830 | `OUT_MW_COUNT` | RO | | K |
+| 0x834 | `IN_MW_PER_PEER` | RO | | K |
+| 0x840 | `MSG_COUNT` | RO | | 4, or 0 without message registers |
+| 0x844 | `MSG_STS` | W1C | 0 | §14.6 |
+| 0x848 | `MSG_MASK` | RW | `0x000F000F` | §14.6 |
+| 0x850 + 8·k | `MSG_IN[k]` | RO | | k < `MSG_COUNT`. +0 `DATA`, reset 0; +4 `SRC`, reset `0xFFFFFFFF` |
+| 0x870 + 8·k | `MSG_OUT[k]` | RW | 0 | k < `MSG_COUNT`. +0 `DST`; +4 `DATA` |
+| 0x900 + 0x10·i | `PEER[i]` | RO | — | i < `PEER_COUNT`. +0 `PORT`; +4 `LINK_GEN` (§14.3); +8 `CFG`: what differs in a mismatch (bit0 windows, bit1 spads, bit2 doorbells, bit3 message registers) |
+| 0xA00 + 0x20·o | `OUT_MW[o]` | RO | | o < K. +0x00 `BAR` (2 or 4); +0x04 `TARGET` (bits 7:0 pidx, bits 15:8 window index at the target); +0x08 `OFFSET_LO/HI` in the BAR; +0x10 `SIZE_LO/HI` |
+| 0x1000 + 0x40·(i·K + w) | `IN_MW[i][w]` | | | Inbound slot w of peer i. Layout and rules of `MW[i]` (§7.1, §7.2); `MW_BAR` reads 0 |
+
+`MW_COUNT` (0x084) reads 0, and the `MW[i]` blocks at 0x100 are reserved:
+`OUT_MW` and `IN_MW` describe the windows. `EVENT_STATUS` and `EVENT_MASK`
+have one more bit, bit4 `MSG`, and `EVENT_MASK` resets to `0x0000001F`.
+
+### 14.3 Link
+
+- `LINK_CTRL.ENABLE` acts towards all peers at once. Otherwise §6.1 holds for
+  each pair of ports on its own: a peer that goes down does not change the link
+  to another one.
+- `LINK_STATUS` summarises: `UP`, `PEER_PRESENT`, `PEER_ENABLED` and
+  `CFG_MISMATCH` are 1 if they are 1 for at least one peer. `SIDE` reads 0. The
+  register at 0x024, `LINK_GEN`, counts the changes of this summary `UP`.
+- `PEER[i].LINK_GEN` starts at 0 with the link down, is incremented on every
+  change of that peer's `UP`, wraps, and is not cleared by a reset (`MUST`).
+  An even value therefore means down and an odd one up, and a difference of 2
+  or more since the last read means that the link was down in between.
+- When a peer's `UP` changes, its bit in `PEER_LINK_CHG` is set and the
+  `LINK_UP` or `LINK_DOWN` event is raised as in §5.4. The events do not name
+  the peer. A driver clears `EVENT_STATUS` first and reads and clears
+  `PEER_LINK_CHG` after that: a later change then raises a new event.
+- `link_disable` (§6.2) is a barrier towards every peer.
+
+### 14.4 Memory windows
+
+An outbound window reaches one fixed peer; the guest cannot redirect it.
+Every peer has one **low** and one **high** window:
+
+| Window o | Kind | BAR | Size | `XLAT_ALIGN` | Reaches pidx |
+|---|---|---|---|---|---|
+| 0 to N − 2 | low | BAR2 | `mw0_size` | 4 KiB | o |
+| N − 1 to K − 1 | high | BAR4 | `mw1_size` | 1 MiB | K − 1 − o |
+
+Window o starts at offset `(o mod (N − 1)) · size` of its BAR. The BAR size is
+(N − 1) · size rounded up to a power of two. An access to the padding behind the
+last window, or one that crosses the end of a window, is dropped: a read returns
+all ones, and `BAD_ACCESS` is set.
+
+At the target, window o lands in inbound slot `IN_MW[s][o]`, where s is the
+**sender's** pidx at the target. The window index is the same at both ends. The
+target opens a slot like an inbound translation in §7.2; a peer can only reach
+its own slots (`MUST`, isolation invariant of §1).
+
+So of the K slots that a port has for peer i, two can receive anything: slot
+`m` and slot `K − 1 − m`, where m is this port's own pidx at peer i. The others
+belong to windows with which peer i reaches other ports. They can be
+programmed, but nothing ever arrives there.
+
+Example, N = 3 (K = 4), windows of port 0:
+
+| Window of port 0 | Reaches | Slot there |
+|---|---|---|
+| 0 (low) | pidx 0 = port 1 | `IN_MW[0][0]` |
+| 1 (low) | pidx 1 = port 2 | `IN_MW[0][1]` |
+| 2 (high) | pidx 1 = port 2 | `IN_MW[0][2]` |
+| 3 (high) | pidx 0 = port 1 | `IN_MW[0][3]` |
+
+The high windows count downwards because Linux `ntb_msi` takes them from the
+end. With N = 2 the windows are those of the two-node device.
+
+In a DMA descriptor (§9.3) `src_mw` and `dst_mw` are outbound window indexes
+(< K) and so also choose the peer. A channel that waits for one peer `SHOULD`
+not hold up a channel that uses another one.
+
+### 14.5 Scratchpads and doorbells
+
+- There is one array of local spads. Every peer can write all of it.
+- `PEER_SPAD[k]` reaches the peer that `PEER_SEL` selects; §6.3 applies to that
+  peer. Software that uses `PEER_SPAD` from more than one context selects and
+  accesses under one lock.
+- A `PEER_DB_SET` write rings **every peer whose link is up**. Clients divide
+  the bits among the ports, so `db_count` is at least N (`MUST`). A bit meant
+  for another port also becomes set in a receiver's `DB_STATUS`; it raises no
+  interrupt there while it is masked.
+- Drop rule: a peer whose link is down gets nothing, neither now nor when it
+  comes back. A doorbell that reaches at least one peer is not a dropped
+  operation. One that reaches no peer (own `ENABLE = 0`, or every peer down) is
+  dropped for all of them: `PEER_DROP` and every bit of `PEER_DROP_MASK` are
+  set.
+
+### 14.6 Message registers (`FEATURES.MSG`)
+
+There are `MSG_COUNT` inbound and as many outbound registers.
+
+- Writing `MSG_OUT[k].DATA` sends the value to inbound register k of the peer
+  `MSG_OUT[k].DST`. It is a posted, peer-directed operation (§6.4, §14.8).
+- The target checks it as in §6.4. If bit k of its `MSG_STS` is 0, it stores the
+  value in `MSG_IN[k].DATA` and the sender's pidx in `MSG_IN[k].SRC`, and sets
+  the bit. If the bit is 1, the register is **full**: the new message is
+  refused, the old one stays.
+- `MSG_STS` bit k: inbound register k holds a message. Writing 1 empties it.
+- `MSG_STS` bit 16 + k: a message from outbound register k was not delivered,
+  because the register at the target was full, the target refused it, the link
+  to that peer was down, `DST` names no peer, or the connection ended before the
+  target had answered. It stays set until it is cleared.
+- A `MSG_STS` read after the `DATA` write shows the outcome of that write
+  (`MUST`; the read is the barrier of §4). It says "not delivered" also for a
+  message whose fate is unknown because the peer went away.
+- `MSG_MASK`: 1 = this status bit raises no event. The `MSG` event is raised
+  when an unmasked `MSG_STS` bit goes from 0 to 1, whether or not others are
+  set, and when a bit that is still 1 is unmasked.
+- When the link to a peer goes down, the `MSG_STS` bits of the inbound registers
+  that hold its messages are cleared, so that it does not block other senders.
+  `DATA` and `SRC` keep their values. `SRC` reads `0xFFFFFFFF` only until the
+  first message after a reset.
+- `DATA` and `SRC` belong together. A driver reads both with one 64-bit access:
+  between two 32-bit ones the register may be emptied by a link loss and filled
+  by another peer.
+- Known limit: a guest that saw bit k set may clear it only after the sender's
+  link went down and another peer's message has taken the register. That second
+  message is lost, though it was reported as delivered.
+
+A device without message registers has `FEATURES.MSG = 0` and `MSG_COUNT = 0`,
+and 0x844 to 0x88F are reserved.
+
+### 14.7 Unreachable peers
+
+§7.4 applies per peer: what counts is the `UP` of the peer that the operation
+is for. Whenever `DEV_STATUS.PEER_DROP` is set, the peer's bit in
+`PEER_DROP_MASK` is set too. The two are cleared separately. A message whose
+`DST` names no peer sets neither.
+
+### 14.8 Ordering, barrier and latency
+
+- The guarantees of §13 hold for each ordered pair of ports. A message counts as
+  one of the operations of §13.1: it arrives after the window writes, spad
+  writes and doorbells that were sent to that peer before it. There is no order
+  between what different peers receive, nor between what arrives from different
+  peers.
+- The barrier of §4 covers all peers: once a BAR0 read has returned, all earlier
+  writes have taken effect at every peer they were for, or were dropped. A read
+  may therefore have to wait for a peer that it has nothing to do with; after a
+  peer doorbell, for every peer whose link is up.
+- An implementation `SHOULD` bound that wait. When it gives up on a peer, the
+  read completes, and it already shows that peer's `UP = 0` and its unanswered
+  messages as not delivered (`MUST`). Annex A gives the bounds of the QEMU
+  device.
+
+### 14.9 Reset
+
+§8 applies. In addition `PEER_SEL`, `PEER_LINK_CHG`, `PEER_DROP_MASK` and the
+message registers take their reset values, all inbound slots of all peers are
+Off, and the link to every peer goes down. `PEER[i].LINK_GEN` keeps counting.
+The outcome of a message sent before the reset is not reported after it.
+
+### 14.10 Configuration
+
+| Parameter | Fabric mode |
+|---|---|
+| `mw_count` | not used; K follows from N |
+| `mw0_size`, `mw1_size` | size of each low and each high window; 4 MiB and 1 MiB by default, a power of two up to 1 GiB, at least 4 KiB and 1 MiB |
+| `spads` | default 64 |
+| `doorbells` | default 64, at least N |
+| message registers | 4 (default) or none |
+
+The window sizes, `spads`, `doorbells` and the number of message registers must
+be equal at all ports. A peer that differs is connected, but its bit in
+`MISMATCH_MASK` is set, `PEER[i].CFG` says what differs, and its link stays
+down; the other links are not affected. The other parameters are those of §11.
+
+### 14.11 Rules for the Linux driver
+
+As §10, with these differences:
+
+- `ntb->topo = NTB_TOPO_SWITCH`. `port_number`, `peer_port_count`,
+  `peer_port_number` and `peer_port_idx` are provided.
+- `link_is_up` returns `LINK_UP_MASK`, one bit per pidx.
+- `mw_count(pidx)` and `peer_mw_count` return K. `mw_get_align`,
+  `mw_set_trans` and `mw_clear_trans` use `IN_MW[pidx][widx]`;
+  `peer_mw_get_addr` uses `OUT_MW[widx]`. A client that sends to pidx i must use
+  a window that reaches i (§14.4).
+- `peer_spad_*` write `PEER_SEL` and access `PEER_SPAD` under one lock.
+- The `msg_*` operations and `peer_msg_write` are provided if
+  `FEATURES.MSG = 1`.
+- If a peer's `LINK_GEN` says that its link was down since the last event, the
+  driver reports this peer, and only this one, as down once before it reports
+  the current state (§10.2).
+- After the link is disabled in remove, all `DB_STATUS` bits are cleared: bits
+  for other ports may still be set.
+
 ## Annex A. Implementation notes (non-normative)
 
 - **ntbd (libvfio-user):** one process, one thread, one `vfu_ctx` per VM.
@@ -817,7 +1063,12 @@ to shared memory visible with a memory barrier.
   channels run in parallel. While a chunk waits for a peer that does not
   answer, only channels that use that peer are held up. After a stop, a
   reset or an error a channel starts its next chunk only when the abandoned
-  one is over.
+  one is over. A chunk is at most 64 KiB on the message path and at most 1 MiB
+  when it is copied through a mapping (`fast-mw=on`), which exceeds the `SHOULD`
+  of §9.4 but takes less time than a message.
+- **Fabric mode (§14)** is implemented by the QEMU-internal device only. It has
+  one connection, and one thread for incoming and one for outgoing messages,
+  per peer.
 - **BAR0 read latency (QEMU-internal device).** A BAR0 read waits, with the
   BQL held, for a SYNC with every peer that has a posted message of this
   end in flight (fabric mode: after a peer doorbell, every peer whose link
@@ -877,3 +1128,4 @@ to shared memory visible with a memory barrier.
 | 0.1 | 2026-11-24 | First draft |
 | 0.2 | 2026-11-24 | Findings of three reviews (Linux conformance, implementability, an independent review): acceptance checked at the target and the isolation invariant; parameters that must be equal on both ends and `CFG_MISMATCH`; spare MSI-X vectors and `MSI_FWD`; `NTB_TOPO_NONE`; `link_is_up == 1`; `LINK_UP`/`LINK_DOWN`/`LINK_GEN`; vector 0 rules; SET/CLR access types; reset tables; DMA state machine, error codes, byte alignment, local→local copies, 4 channels, vIOMMU excluded; `peer_db_addr` removed; MW0 default 4 MiB; lower bounds (spads ≥ 9, doorbells ≥ 4); ordering guarantees in §13 |
 | 0.3 | 2026-11-24 | Verification of v0.2: completion definition for posted writes (§4) and driver barrier reads (§10.4); `MSIX_SPARE = 0` when `MSI_FWD = 0`; rules for non-RAM accesses; `LINK_STATUS` derived, `LINK_GEN` not reset; kinds of reset clarified; symmetric `PEER_PRESENT`, session number (§13.6); `peer_spad_addr` removed; exact vector allocation; probe/remove; vIOMMU definition; DMA edge cases (HEAD error, reserved fields, ring overflow, BME); BAR1 and access-size precedence; one message for multi-bit doorbell writes. Verification of v0.3 (within the same version): `MAGIC` check on barrier reads and the rule to leak memory; DMA `status` only for errors 1–4; acceptance number owned by the target, 100 ms mandatory for ntbd; BQL in the QEMU-internal device; effective `n_spare`; definition of RAM; local client reconnect = reset; no mmap in ntbd; unmasking `EVENT_MASK`; vIOMMU "not verified". Later (2026-11-25): HEAD-rewind rule in §9.5/§9.6; ntbd drains the other end's pending requests before register reads (Annex A); translated to English |
+| 0.4 | 2026-12-23 | Fabric mode: §14, device ID `0x10f1`, `FEATURES` bits 3 (`MSG`) and 5 (`FABRIC`). Two-node mode stays at 0.3; its registers did not change. §9.5: a loss during a chunk may be error 3 or 4 |
