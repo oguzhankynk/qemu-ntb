@@ -46,6 +46,8 @@
 # VM, and checks and times it; its output goes to sync/<vm>.unplugged or
 # sync/<vm>.sysreset-done. The file's content: "key=value ..." arguments.
 # Needs QMP=1, unplug needs ROOT_PORT=1 too.
+# sync/<vm>.count: holds an extended regex; the harness writes the number of
+# lines of that VM's log that match it to sync/<vm>.counted.
 # TWO_NODE=1 (N = 2): a two-node link instead of a fabric.
 # Logs: out/logs/vm-<x>.log (earlier boots: vm-<x>-boot<n>.log), results:
 # out/share/result-<x>.txt. A QEMU log with an assertion failure or a
@@ -193,6 +195,11 @@ while [ $ndone -lt "$N" ]; do
             python3 "$ROOT/scripts/qmp-request.py" "$r" "$x" "$RUN" "$SHARE/sync" \
                 "$(pgrep -P "${pid[$x]}")" $args > "$LOGS/qmp-$x.txt" 2>&1 < /dev/null &
         done
+        if [ -s "$SHARE/sync/$x.count" ]; then
+            grep -caE -f "$SHARE/sync/$x.count" "$LOGS/vm-$x.log" > "$SHARE/sync/$x.counting"
+            rm -f "$SHARE/sync/$x.count"
+            mv "$SHARE/sync/$x.counting" "$SHARE/sync/$x.counted"
+        fi
         if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
             rm -f "$SHARE/sync/$x.replace"
             if [ "${port[$x]}" = 0 ]; then

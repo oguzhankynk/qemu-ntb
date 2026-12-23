@@ -23,15 +23,16 @@
 #   each must end with the peer error within 1 s, the fourth goes on. Then the
 #   victim starts again, and copies to it work.
 # TEST_ARGS=mute: the victim runs with the test-only property x-mute-calls and
-#   answers no call for a while, but its keepalives go on. Three times, three
+#   answers no call for a while, but its keepalives go on. In each round three
 #   channels start a copy into its closed high window in the same moment:
 #   every one must end with the peer error at the deadline, and the fourth
 #   goes on. Several calls then miss their own deadline on one connection,
 #   which counts as one miss: the victim is taken back after 1 s, not later,
-#   each time (it answers in between). The QEMU log must say both: one late
-#   call per round, and one round at least with two. (Whether a second call
-#   reaches its own deadline before the first one's drop ends it is a matter
-#   of microseconds; with three rounds of three calls it has always happened.)
+#   each time (it answers in between). In every round the QEMU log must name
+#   one late call at least. Whether a second one reaches its own deadline
+#   before the first one's drop ends it is a matter of microseconds, so there
+#   are 3 to 10 rounds, until every VM had one with two; if one never had, the
+#   case was not exercised, and the run fails for that.
 #   Run: QNTB_OPTS_<last VM>=x-mute-calls=<abs path of out/share>/sync/mute
 #        TEST_ARGS=mute scripts/run-fabric.sh <N> tests/f6-dma.sh
 #
@@ -88,7 +89,7 @@ i=0; while [ $i -lt $NP ]; do
     i=$((i + 1))
 done
 
-MUTES="mute1 mute2 mute3"
+MUTE_MIN=3 MUTE_MAX=10  # rounds
 SZ=131072               # two chunks a copy on the message path
 VI=$((NP - 1))          # the victim's pidx (it has the highest port) and low window
 HI=$((K - 1 - VI))      # its high window, closed
@@ -126,12 +127,19 @@ if [ "$ME" = "$LAST" ]; then
         barrier checked
     else
         barrier up
-        [ "$MODE" = mute ] && { ROUNDS=$MUTES; go=unmuted; } || { ROUNDS="engine reads"; go=resumed; }
-        for r in $ROUNDS; do
+        # mute: until the first VM says that it was the last round
+        [ "$MODE" = mute ] && { r=mute1; go=unmuted; } || { r=engine; go=resumed; }
+        while [ -n "$r" ]; do
             wait_file $SYNC/$go-$r 300 || fail "$r: never $go"
             up_all "$r: $go"
             barrier up-$r
             barrier checked-$r
+            case $r in
+            engine) r=reads ;;
+            reads) r="" ;;
+            *) wait_file $SYNC/after-$r 100 || fail "$r: no word on the next round"
+               r=$(cat $SYNC/after-$r) ;;
+            esac
         done
     fi
     i=0; while [ $i -lt $NP ]; do check_copy "victim" $i; i=$((i + 1)); done
@@ -188,6 +196,12 @@ check_others() {        # <what> <longest gap allowed, ms; 0: only log it>
     done
 }
 stop_load() { for c in $OTHERS $VCH; do cmd stop $c; done; }
+# <regex>: how many lines of this VM's log match (QEMU's lines are in it too)
+count_log() {
+    rm -f "$SYNC/${ME:?}.counted"
+    echo "$1" > $SYNC/$ME.countre; mv $SYNC/$ME.countre $SYNC/$ME.count
+    wait_file $SYNC/$ME.counted 30 && cat $SYNC/$ME.counted || echo 0
+}
 # <step>: the first VM waits until every VM but the victim is there
 gather() {
     touch $SYNC/$ME.$1
@@ -215,9 +229,9 @@ fi
 
 if [ "$MODE" = mute ]; then
     VPORT=$((N - 1)); VCH="1 2 3"; OTHERS=0
-    # one more: in at least one round two calls missed their own deadline
-    echo "$ME peer port $VPORT did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
-    for r in $MUTES; do
+    seen=0; both=0; round=1
+    while [ $round -gt 0 ]; do
+        r=mute$round
         cmd start 0 0 0 $SZ 0
         sleep 0.5
         cmd mark
@@ -233,15 +247,32 @@ if [ "$MODE" = mute ]; then
         if gather measured-$r; then rm -f "${SYNC:?}/mute"; touch $SYNC/unmuted-$r; fi
         wait_file $SYNC/unmuted-$r 100 || fail "$r: the mute did not end"
         echo "$ME port $VPORT missed a call deadline, taken back in (1000|[0-9]{1,3}) ms" >> $SHARE/expect-log.txt
-        echo "$ME peer port $VPORT did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
         up_all "$r: unmuted"
         stop_load
         barrier up-$r
         # with calls: the victim answers, so that its damping starts over
         [ "$(cat $D/peer$VI/spad0)" = 0xffffffff ] && fail "$r: the victim does not answer again"
         check_copy "$r: unmuted" $VI
+        n=$(count_log "peer port $VPORT did not answer MW_WR within call-timeout-ms"); late=$((n - seen)); seen=$n
+        [ $late -ge 1 ] && pass "$r: $late calls missed their own deadline" ||
+            fail "$r: the log names no call that missed its own deadline"
+        [ $late -ge 2 ] && { both=$((both + 1)); touch $SYNC/$ME.both; }
         barrier checked-$r
+        # the first VM decides whether there is another round
+        if [ "$ME" = "$FIRST" ]; then
+            next=""
+            for v in $ALL; do
+                [ $v = $LAST ] || [ -e $SYNC/$v.both ] || [ $round -ge $MUTE_MAX ] || next=mute$((round + 1))
+            done
+            [ $round -lt $MUTE_MIN ] && next=mute$((round + 1))
+            echo "$next" > $SYNC/after-$r.new; mv $SYNC/after-$r.new $SYNC/after-$r
+        fi
+        wait_file $SYNC/after-$r 100 || fail "$r: no word on the next round"
+        next=$(cat $SYNC/after-$r)
+        [ -n "$next" ] && round=${next#mute} || { rounds=$round; round=0; }
     done
+    [ $both -ge 1 ] && pass "mute: two calls missed their own deadline in $both of $rounds rounds" ||
+        fail "mute: not exercised: never two late calls in one of $rounds rounds"
     finish
 fi
 
