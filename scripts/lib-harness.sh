@@ -99,17 +99,55 @@ check_kernel_log() {
 }
 
 # A test may name known guest bugs in out/share/known-bugs.txt, lines of
-# "<regex><tab><text>". A VM log with a kernel warning that matches one gets a
-# second line naming it. The run fails all the same.
+# "<regex><tab><regex><tab><text>". A kernel report (see kernel_reports) that
+# matches the first regex and not the second gets another line naming the bug.
+# The run fails all the same.
 known_bug() {
-    local re text
+    local re not text report
     [ -f "$SHARE/known-bugs.txt" ] || return 0
-    while IFS=$'\t' read -r re text; do
-        [ -n "$re" ] || continue
-        grep -qE -- "$re" "$LOGS/vm-$1.log" &&
-            echo "=== FAILURE (known guest bug): VM $1: $text"
-    done < "$SHARE/known-bugs.txt"
+    while IFS= read -r report; do
+        while IFS=$'\t' read -r re not text; do
+            [ -n "$re" ] && [ -n "$not" ] && [ -n "$text" ] || continue
+            grep -qE -- "$re" <<< "$report" && ! grep -qE -- "$not" <<< "$report" &&
+                echo "=== FAILURE (known guest bug): VM $1: ${report%% ;*}: $text"
+        done < "$SHARE/known-bugs.txt"
+    done < <(kernel_reports "$LOGS/vm-$1.log")
     return 0
+}
+
+# Prints each BUG, WARNING, Oops or KASAN report of a VM log as one line:
+#   <header> ; <modules> ; <workqueue> ; stack: <f> <f> ; maybe: <f> ; freed: <f> <f> ;
+# stack is where it happened (with the function at RIP), maybe the entries of
+# that trace marked "?", freed the stack that freed the object (KASAN).
+kernel_reports() {
+    tr -d '\r' < "$1" | sed -E 's/^\[ *[0-9]+\.[0-9]+\] ?(\[ *[CT][0-9]+\] )?//' | awk '
+        function flush() {
+            if (head != "")
+                print head " ; " mods " ; " wq " ; stack:" stack " ; maybe:" maybe " ; freed:" freed " ;"
+            head = mods = wq = stack = maybe = freed = sec = ""
+        }
+        /BUG: |WARNING: |general protection fault|Oops: / {
+            # "Oops:" also follows the BUG line of the same report
+            if (!(/Oops: / && head ~ /BUG: / && stack == "")) { flush(); head = $0 }
+            next
+        }
+        head == "" { next }
+        /---\[ end trace/ { flush(); next }
+        /^Modules linked in:/ { mods = $0; next }
+        /^Workqueue:/ { wq = $0; next }
+        /^RIP: 0010:/ && stack == "" { split($2, r, ":"); sub(/\+.*/, "", r[2]); stack = " " r[2]; next }
+        /^ *Call Trace:/ { if (sec == "") sec = "stack"; next }
+        /^Freed by/ { sec = "freed"; next }
+        /<\/TASK>/ || /^$/ || /^[A-Z][a-z]+ .*:$/ { if (sec != "") sec = "none"; next }
+        sec == "stack" || sec == "freed" {
+            f = $1 == "?" ? $2 : $1
+            if (f !~ /\+0x/) next
+            sub(/\+.*/, "", f)
+            if (sec == "freed") freed = freed " " f
+            else if ($1 == "?") maybe = maybe " " f
+            else stack = stack " " f
+        }
+        END { flush() }'
 }
 
 check_result() {
