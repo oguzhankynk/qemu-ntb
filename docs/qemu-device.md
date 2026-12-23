@@ -1,9 +1,10 @@
 # The QEMU device
 
-`qntb` is a PCI device built into QEMU. Each VM gets one function; two
-functions connect over a UNIX socket and form one NTB link. The guest sees
+`qntb` is a PCI device built into QEMU. Each VM gets one function. Two
+functions connect over a UNIX socket and form one NTB link, or two to eight
+form a [fabric](#connecting-a-fabric-of-vms). The guest sees
 the device described in the [specification](SPEC.md), so the same Linux
-driver works with it and with `ntbd`.
+driver works with it and, for two VMs, with `ntbd`.
 
 The device is not part of upstream QEMU. This repository ships the source
 (`qemu/hw/misc/qntb.c`) and a small build patch; `scripts/build-qemu.sh`
@@ -31,10 +32,41 @@ qemu-system-x86_64 ... \
     -device qntb,socket=/tmp/ntb.sock
 ```
 
-### Fast memory windows
+## Connecting a fabric of VMs
+
+In fabric mode every VM has one port, and every port reaches every other one.
+Create a directory, and give each VM the same `fabric` and `ports` and its own
+`port`:
+
+```sh
+mkdir -m 700 /tmp/ntb-fabric
+# VM 0
+qemu-system-x86_64 ... -device qntb,fabric=/tmp/ntb-fabric,port=0,ports=3
+# VM 1
+qemu-system-x86_64 ... -device qntb,fabric=/tmp/ntb-fabric,port=1,ports=3
+# VM 2
+qemu-system-x86_64 ... -device qntb,fabric=/tmp/ntb-fabric,port=2,ports=3
+```
+
+The VMs can be started in any order, and each can be stopped and started again
+while the others run. The device makes `port<p>.sock` and `port<p>.lock` in the
+directory; a second VM with the same port refuses to start. Each fabric needs a
+directory of its own. If fabrics have different `fabric-id`s, ports that meet by
+mistake refuse each other.
+
+The guest sees a different PCI device (`1af4:10f1` instead of `1af4:10f0`) with
+registers for several peers ([SPEC §14](SPEC.md#14-fabric-mode-version-04)).
+`ntb_hw_qntb` drives both. Linux finds the ports through the multi-port calls of
+the NTB API (`ntb_peer_port_count()` and so on). For N ports the device has
+2 (N − 1) memory windows, two for each peer.
+
+`scripts/run-fabric.sh` starts such VMs for the tests; see
+[Getting started](getting-started.md#a-fabric-of-vms) for an example by hand.
+
+## Fast memory windows
 
 By default every access through a memory window is a message, which is
-slow. For speed, turn on `fast-mw` on both ends, give each VM shared RAM and
+slow. For speed, turn on `fast-mw` on both ends (in a fabric, on all ports), give each VM shared RAM and
 run with KVM:
 
 ```sh
@@ -44,7 +76,7 @@ qemu-system-x86_64 -accel kvm ... \
     -device qntb,socket=/run/ntb/link.sock,server=on,fast-mw=on
 ```
 
-Each QEMU then receives a file descriptor for the other one's guest RAM, so
+Each QEMU then receives a file descriptor for the guest RAM of every peer, so
 only use it between QEMUs that trust each other, and keep the socket in a
 directory only they can reach. Without shared RAM (or with TCG) the device
 falls back to messages. See [How it works](#how-it-works).
@@ -53,14 +85,18 @@ falls back to messages. See [How it works](#how-it-works).
 
 | Property | Default | Meaning |
 |---|---|---|
-| `socket` | (required) | Path of the UNIX socket |
-| `server` | `off` | `on`: listen on `socket` (end A); `off`: connect to it (end B) |
-| `mw-count` | 2 | Memory windows, 1 or 2 |
-| `mw0-size`, `mw1-size` | 4M, 1M | Window sizes, powers of two up to 1G |
-| `spads` | 16 | Scratchpads, 9–128 |
-| `doorbells` | 32 | Doorbell bits, 4–64 |
-| `db-vectors` | 4 | MSI-X vectors for doorbells |
-| `msix-spare` | 4 | Extra MSI-X vectors for `ntb_msi` (used when `msi-fwd=on`) |
+| `socket` | (none) | Two-node mode, required there: path of the UNIX socket |
+| `server` | `off` | Two-node mode. `on`: listen on `socket` (end A); `off`: connect to it (end B) |
+| `fabric` | (none) | Selects fabric mode: directory of the port sockets. Not together with `socket` or `server` |
+| `port` | (none) | Fabric mode, required there: this device's port, 0 to `ports` − 1 |
+| `ports` | (none) | Fabric mode, required there: number of ports, 2–8 |
+| `fabric-id` | 0 | Fabric mode: a 64-bit number that must be equal at all ports |
+| `mw-count` | 2 | Memory windows, 1 or 2. Ignored in fabric mode, which has 2 per peer |
+| `mw0-size`, `mw1-size` | 4M, 1M | Window sizes, powers of two up to 1G. In fabric mode the size of each low and each high window (SPEC §14.4), at least 4K and 1M |
+| `spads` | two-node 16, fabric 64 | Scratchpads, 9–128 |
+| `doorbells` | two-node 32, fabric 64 | Doorbell bits, 4–64, in fabric mode at least `ports` |
+| `db-vectors` | 4 | MSI-X vectors for doorbells, 1–32, at most `doorbells` |
+| `msix-spare` | 4 | Extra MSI-X vectors for `ntb_msi`, 0–32 (used when `msi-fwd=on`) |
 | `dma-channels` | 4 | DMA channels, 0–8 |
 | `msi-fwd` | `on` | Inbound MSI forwarding (SPEC §7.3), needed by Linux `ntb_msi` |
 | `fast-mw` | `off` | Map the peer's RAM behind the memory windows (needs KVM and shared RAM) |
@@ -74,9 +110,11 @@ falls back to messages. See [How it works](#how-it-works).
 | `x-dma-no-deadline` | `off` | Test only: the MW_WR call of a DMA chunk has no deadline, so that only the bound on the wait for DMA chunks (BME = 0, a reset) ends it (`tests/f9-dmanet.sh`) |
 | `x-dma-chunk-delay-ms` | 0 | Test only: every DMA chunk rests this long, in flight, before it writes its data (0..1000), so that a stop, reset or unplug that does not wait for the chunk shows as a late write (`tests/f9-dmaunplug.sh`, `tests/f9-dmafnreset.sh`, `tests/f9-dmasysreset.sh`). Keep it well below `call-timeout-ms` |
 
-`mw-count`, the window sizes, `spads` and `doorbells` must be equal on both
-ends. If they differ, `LINK_STATUS.CFG_MISMATCH` is set and the link stays
-down. The other properties may differ.
+`mw-count`, the window sizes, `spads`, `doorbells` and, in fabric mode, `msg`
+must be equal on both ends. If they differ, `LINK_STATUS.CFG_MISMATCH` is set
+and the link stays down; in a fabric only the links to the port that differs.
+`ports` and `fabric-id` must be equal too: a port refuses a connection from one
+that differs, and logs it. The other properties may differ.
 
 ## Link lifetime
 
@@ -84,7 +122,9 @@ down. The other properties may differ.
   new peer connects, it comes up again once both drivers enable it.
 - If the peer stops answering (stopped with `SIGSTOP`, hung, or stuck in a
   debugger), the link goes down after 2 seconds without any message from it.
-  Both ends send a keepalive every 500 ms.
+  An end that has nothing else to send sends a keepalive every 500 ms.
+- In a fabric this holds for every pair of ports on its own: a port that goes
+  away does not touch the links between the others.
 - A VM reset or the `RESET` register resets that end only; the peer sees the
   link go down.
 
@@ -104,7 +144,8 @@ exchanges a SYNC message with the peer; this gives the barrier the
 specification relies on (SPEC §4): after a BAR0 read returns, everything
 this end sent before has reached the peer.
 
-These threads of the device do the work outside the vCPUs:
+These threads of the device do the work outside the vCPUs. In a fabric there
+is one rx and one tx thread per peer:
 
 | Thread | Job |
 |---|---|
@@ -152,6 +193,15 @@ Measured with the test suite on a laptop (KVM, debug guest kernel); see
 ## Limitations
 
 - x86-64 hosts only (the protocol uses host byte order).
+- At most 8 ports in a fabric, all on one host. No multicast windows, and no
+  fabric with `ntbd`.
+- All VMs of a fabric trust each other as two linked VMs do: every port can
+  write every other port's scratchpads and ring its doorbells.
+- A peer doorbell rings every port that is up, as the Linux call
+  `ntb_peer_db_set()` names no peer (SPEC §14.5). The next register read
+  therefore waits for all of them, a stalled one included.
+- Linux clients in a fabric: see
+  [what they can do there](testing.md#linux-clients-on-a-fabric).
 - With `fast-mw=on`, the two QEMU processes must trust each other: each one
   receives a file descriptor for the other's guest RAM. Guests cannot use
   this; they only reach the windows the peer opened.
