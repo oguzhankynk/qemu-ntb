@@ -369,8 +369,8 @@ down, and nothing may be written to a's buffers afterwards. With
 pause meanwhile (`bar0r`, `bar0w`: a register; `mwr`, `mww`: a window). A
 vCPU that found the region just before the removal does its access just
 after it; run it with `SMP=4`. The MSI-X table (`msixr`, `msixw`) is left
-out: QEMU 11.1 aborts on such an access for every PCI device with MSI-X
-(`hw/pci/msix.c`).
+out: from its code (`hw/pci/msix.c`), QEMU 11.1 should abort on such an
+access for every PCI device with MSI-X. This has not been tried.
 
 `tests/f9-dmafnreset.sh` (`ROOT_PORT=1`) resets a's device through the
 `RESET` register and with a secondary bus reset while every channel copies:
