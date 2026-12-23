@@ -16,7 +16,12 @@
 #                   FAST_MW=off uses the message path for windows (default
 #                   here: on; the device's own default is off).
 #                   FABRIC=<dir>:<port>:<ports> adds one device in fabric
-#                   mode (multi-port; scripts/run-fabric.sh) instead.
+#                   mode (multi-port; scripts/run-fabric.sh) instead;
+#                   with ports "two" the device is an end of a two-node link
+#                   (<dir>/link.sock, port 0 listens).
+#                   ROOT_PORT=1 puts that device (id ntb0) behind a PCIe root
+#                   port with native hotplug, so that it can be unplugged.
+# QMP_DIR: opens two QMP sockets there, <name>.qmp and <name>.qmp2.
 # QEMU_BIN: another QEMU binary (e.g. a build with sanitizers).
 set -euo pipefail
 
@@ -87,7 +92,17 @@ done
 if [ -n "${FABRIC:-}" ]; then
     IFS=: read -r fdir fport fports <<< "$FABRIC"
     per="QNTB_OPTS_${NAME^^}"; per="${!per:-}"
-    ARGS+=(-device "qntb,fabric=$fdir,port=$fport,ports=$fports,fast-mw=${FAST_MW:-on}${QNTB_OPTS:+,$QNTB_OPTS}${per:+,$per}")
+    if [ "$fports" = two ]; then
+        dev="qntb,socket=$fdir/link.sock,server=$([ "$fport" = 0 ] && echo on || echo off)"
+    else
+        dev="qntb,fabric=$fdir,port=$fport,ports=$fports"
+    fi
+    if [ -n "${ROOT_PORT:-}" ]; then
+        ARGS+=(-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off
+               -device pcie-root-port,id=rp0,chassis=1,slot=1)
+        dev="$dev,id=ntb0,bus=rp0"
+    fi
+    ARGS+=(-device "$dev,fast-mw=${FAST_MW:-on}${QNTB_OPTS:+,$QNTB_OPTS}${per:+,$per}")
 fi
 
 # MESH_NET=<group port>: a virtio-net NIC on an L2 network shared by every VM
@@ -96,6 +111,11 @@ fi
 if [ -n "${MESH_NET:-}" ]; then
     ARGS+=(-netdev "socket,id=mesh,mcast=239.255.42.1:$MESH_NET,localaddr=127.0.0.1"
            -device "virtio-net-pci,netdev=mesh,mac=${MESH_MAC:-52:54:00:42:00:01}")
+fi
+
+if [ -n "${QMP_DIR:-}" ]; then
+    ARGS+=(-qmp "unix:$QMP_DIR/$NAME.qmp,server=on,wait=off"
+           -qmp "unix:$QMP_DIR/$NAME.qmp2,server=on,wait=off")
 fi
 
 # the NTB devices as configured, for the log (tests check their options)

@@ -39,6 +39,14 @@
 # sync/<vm>.paused; sync/<vm>.cont lets it run again (SIGCONT) and creates
 # sync/<vm>.resumed. Its connections stay open meanwhile: its peers see a
 # peer that has stopped answering.
+# With a number in sync/<vm>.stop, SIGSTOP comes that many ms later than
+# .paused.
+# sync/<vm>.unplug, sync/<vm>.sysreset: scripts/qmp-request.py removes that
+# VM's device (device_del; the guest must power the slot off) or resets the
+# VM, and checks and times it; its output goes to sync/<vm>.unplugged or
+# sync/<vm>.sysreset-done. The file's content: "key=value ..." arguments.
+# Needs QMP=1, unplug needs ROOT_PORT=1 too.
+# TWO_NODE=1 (N = 2): a two-node link instead of a fabric.
 # Logs: out/logs/vm-<x>.log (earlier boots: vm-<x>-boot<n>.log), results:
 # out/share/result-<x>.txt. A QEMU log with an assertion failure or a
 # sanitizer error fails the run. A guest may write out/share/expect-log.txt,
@@ -68,6 +76,13 @@ FDIR="$RUN/fabric"
 mkdir -p "$FDIR"
 KILL_DELAYS="${KILL_DELAYS:-0 0 0.001 0.002 0.005 0.01 0.02 0.05 0.1 0.2 0.3 0.5}"
 REPLACE_KILL_S="${REPLACE_KILL_S:-5}"
+[ -n "${QMP:-}" ] && export QMP_DIR="$RUN"
+PORTS=$N
+if [ -n "${TWO_NODE:-}" ]; then
+    [ "$N" = 2 ] || { echo "TWO_NODE needs N = 2" >&2; exit 2; }
+    PORTS=two
+fi
+printf '%s\n' "${TWO_NODE:+two-node}" > "$SHARE/link-mode"
 NETPORT=""
 [ "${CTRL_NET:-1}" != 0 ] && NETPORT=$((20000 + $$ % 20000))
 
@@ -77,7 +92,7 @@ start_vm() {
     local x=$1
     boot[$x]=$(( ${boot[$x]:-0} + 1 ))
     echo "${boot[$x]}" > "$SHARE/sync/$x.boot"
-    FABRIC="${2:-$FDIR}:${port[$x]}:$N" MESH_NET="$NETPORT" \
+    FABRIC="${2:-$FDIR}:${port[$x]}:$PORTS" MESH_NET="$NETPORT" \
         MESH_MAC="52:54:00:42:00:0$((port[$x] + 1))" AUTORUN=autorun.sh \
         timeout "$TIMEOUT" "$ROOT/scripts/run-vm.sh" "$x" \
         > "$LOGS/vm-$x.log" 2>&1 < /dev/null &
@@ -145,14 +160,19 @@ while [ $ndone -lt "$N" ]; do
             continue
         fi
         if [ -e "$SHARE/sync/$x.stop" ] && [ -z "${paused[$x]:-}" ]; then
-            rm -f "$SHARE/sync/$x.stop"
+            stop_ms=$(cat "$SHARE/sync/$x.stop"); rm -f "$SHARE/sync/$x.stop"
             paused[$x]=$(pgrep -P "${pid[$x]}")
             if [ -z "${paused[$x]}" ]; then
                 harness_fail "VM $x: no QEMU to stop"
                 unset "paused[$x]"
             else
-                kill -STOP "${paused[$x]}"
-                echo "=== $x stopped (SIGSTOP)"
+                if [ "${stop_ms:-0}" -gt 0 ]; then
+                    (sleep "$(printf '%d.%03d' $((stop_ms / 1000)) $((stop_ms % 1000)))"
+                     kill -STOP "${paused[$x]}") &
+                else
+                    kill -STOP "${paused[$x]}"
+                fi
+                echo "=== $x stopped (SIGSTOP, ${stop_ms:-0} ms later)"
                 touch "$SHARE/sync/$x.paused"
             fi
             continue
@@ -165,6 +185,14 @@ while [ $ndone -lt "$N" ]; do
             touch "$SHARE/sync/$x.resumed"
             continue
         fi
+        for r in unplug sysreset; do
+            [ -e "$SHARE/sync/$x.$r" ] || continue
+            args=$(cat "$SHARE/sync/$x.$r"); rm -f "$SHARE/sync/$x.$r"
+            echo "=== $x: $r $args"
+            # shellcheck disable=SC2086
+            python3 "$ROOT/scripts/qmp-request.py" "$r" "$x" "$RUN" "$SHARE/sync" \
+                "$(pgrep -P "${pid[$x]}")" $args > "$LOGS/qmp-$x.txt" 2>&1 < /dev/null &
+        done
         if [ -e "$SHARE/sync/$x.replace" ] && [ -z "${killed[$x]:-}" ]; then
             rm -f "$SHARE/sync/$x.replace"
             if [ "${port[$x]}" = 0 ]; then

@@ -94,7 +94,22 @@ check_kernel_log() {
     if grep -E "$KPAT" "$LOGS/vm-$name.log" | grep -qvF "$KIGNORE"; then
         harness_fail "VM $name: kernel warning"
         grep -E "$KPAT" "$LOGS/vm-$name.log" | grep -vF "$KIGNORE" | head -n 8
+        known_bug "$name"
     fi
+}
+
+# A test may name known guest bugs in out/share/known-bugs.txt, lines of
+# "<regex><tab><text>". A VM log with a kernel warning that matches one gets a
+# second line naming it. The run fails all the same.
+known_bug() {
+    local re text
+    [ -f "$SHARE/known-bugs.txt" ] || return 0
+    while IFS=$'\t' read -r re text; do
+        [ -n "$re" ] || continue
+        grep -qE -- "$re" "$LOGS/vm-$1.log" &&
+            echo "=== FAILURE (known guest bug): VM $1: $text"
+    done < "$SHARE/known-bugs.txt"
+    return 0
 }
 
 check_result() {
