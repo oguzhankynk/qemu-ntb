@@ -28,7 +28,10 @@
 #   every one must end with the peer error at the deadline, and the fourth
 #   goes on. Several calls then miss their own deadline on one connection,
 #   which counts as one miss: the victim is taken back after 1 s, not later,
-#   each time (it answers in between). The QEMU log must say both.
+#   each time (it answers in between). The QEMU log must say both: one late
+#   call per round, and one round at least with two. (Whether a second call
+#   reaches its own deadline before the first one's drop ends it is a matter
+#   of microseconds; with three rounds of three calls it has always happened.)
 #   Run: QNTB_OPTS_<last VM>=x-mute-calls=<abs path of out/share>/sync/mute
 #        TEST_ARGS=mute scripts/run-fabric.sh <N> tests/f6-dma.sh
 #
@@ -212,6 +215,8 @@ fi
 
 if [ "$MODE" = mute ]; then
     VPORT=$((N - 1)); VCH="1 2 3"; OTHERS=0
+    # one more: in at least one round two calls missed their own deadline
+    echo "$ME peer port $VPORT did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
     for r in $MUTES; do
         cmd start 0 0 0 $SZ 0
         sleep 0.5
@@ -228,9 +233,7 @@ if [ "$MODE" = mute ]; then
         if gather measured-$r; then rm -f "${SYNC:?}/mute"; touch $SYNC/unmuted-$r; fi
         wait_file $SYNC/unmuted-$r 100 || fail "$r: the mute did not end"
         echo "$ME port $VPORT missed a call deadline, taken back in (1000|[0-9]{1,3}) ms" >> $SHARE/expect-log.txt
-        for c in 1 2; do
-            echo "$ME peer port $VPORT did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
-        done
+        echo "$ME peer port $VPORT did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
         up_all "$r: unmuted"
         stop_load
         barrier up-$r
