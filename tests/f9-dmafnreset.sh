@@ -3,11 +3,12 @@
 # scripts/run-fabric.sh with ROOT_PORT=1, N = 2 or 3, or N = 2 with TWO_NODE=1;
 # needs tests/kmod built). VM a resets its device through the RESET register
 # and through a secondary bus reset of its root port (the device has no FLR),
-# until 100 (600 without fast-mw) and 240 copies were cut off (up to 3 minutes).
-# Required: once the BAR0 read after RESET,
-# or the config write of the bus reset, has returned, nothing is written any
-# more; after every reset a copy works again; at the end, with the driver
-# loaded again, DMA to every peer works on every channel, with a data check.
+# until 100 (600 without fast-mw) and 240 copies were cut off. Each of the two
+# parts ends after 90 s at the latest, and fails if it cut off fewer by then.
+# Required: once the BAR0 read after RESET, or the config write of the bus
+# reset, has returned, nothing is written any more; after every reset a copy
+# works again; at the end, with the driver loaded again, DMA to every peer
+# works on every channel, with a data check.
 ME="$1"
 SHARE=/mnt/share
 SYNC=$SHARE/sync
@@ -87,7 +88,9 @@ if [ "$ME" = "$FIRST" ]; then
         [ $k = reg ] && { [ $FAST = off ] && n=600 || n=100; }
         cmd fnreset $k 0 0 $LEN $n
         s=$(line fnreset); cut=$(field "$s" cut)
-        ok $([ "$(field "$s" fail)" = 0 ] && [ "$cut" -ge $n ]; echo $?) "$k: $cut copies cut off, a copy worked after each reset: $s"
+        if [ "$cut" -ge $n ]; then pass "$k: $cut copies cut off: $s"
+        else fail "$k: too few copies cut off, $cut of $n: $s"; fi
+        ok $([ "$(field "$s" fail)" = 0 ]; echo $?) "$k: rounds without a working copy after the reset: $(field "$s" fail)"
         ok $([ "$(field "$s" late)" = 0 ]; echo $?) "$k: copies written after the reset: $(field "$s" late)"
         ok $([ "$(field "$s" wrong)" = 0 ]; echo $?) "$k: copies with wrong data after a reset: $(field "$s" wrong)"
     done

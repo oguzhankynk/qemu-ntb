@@ -57,8 +57,11 @@
  *     fnreset <reg|bus> <o> <off> <len> <n>
  *           as bme, but with a function reset: through the RESET register and
  *           a BAR0 read, or a secondary bus reset of the port above. Each
- *           round enables the link again and waits until a copy works. The
- *           driver knows nothing of it: load it again afterwards
+ *           round enables the link again and waits until a copy works. Until
+ *           n copies were cut off, at most FNR_MS: a round in which a channel
+ *           was through before the reset doubles the copies queued per channel
+ *           (queue in stat), up to NDESC. The driver knows nothing of it: load
+ *           it again afterwards
  *     read1 <mask> [<peers> <size> <pidx>]
  *                    a posted write for every peer (or those in the mask
  *                    peers), stop the channels in mask, then one BAR0 read:
@@ -95,12 +98,14 @@ module_param(dev, charp, 0444);
 MODULE_PARM_DESC(dev, "PCI name of the qntb device");
 
 #define NCH		8
-#define NDESC		16
+#define NDESC		256
 #define F_SRC_MW	BIT(1)
 #define F_DST_MW	BIT(2)
 #define SMALL		SZ_4K
 #define STUCK_MS	20000
 #define MAX_TRIES	40
+#define FNR_QUEUE	16	/* fnreset: copies queued per channel at first */
+#define FNR_MS		90000	/* fnreset: longest run */
 #define FLOOD		8
 #define PEER_SPAD_MAX	16
 #define NR_HAMMERS	3
@@ -147,6 +152,7 @@ static DEFINE_MUTEX(cmd_lock);
 static u32 reads_n, reads_slow;
 static s64 reads_worst_ms;
 static struct { u32 n, cut, late, order, fail; } ab, bme, fnr;
+static u32 fnr_queue;
 static struct { u32 abp, busy, left, late, gone, hammers; s64 us; } ej;
 static struct { u32 n; s64 wr_ms, rd_ms; } rd1;
 static u32 changed;
@@ -229,8 +235,9 @@ static void chan_start(struct chan *c)
 	c->head = 0;
 }
 
-static struct hw_desc *post(struct chan *c, u64 src, u64 dst, u32 len,
-			    u16 flags, u8 mw)
+/* Queue a descriptor; the device sees it once ring_head() is called. */
+static struct hw_desc *put(struct chan *c, u64 src, u64 dst, u32 len,
+			   u16 flags, u8 mw)
 {
 	struct hw_desc *h = (struct hw_desc *)c->ring.va + c->head % NDESC;
 
@@ -243,8 +250,21 @@ static struct hw_desc *post(struct chan *c, u64 src, u64 dst, u32 len,
 	h->rsvd = 0;
 	WRITE_ONCE(h->status, 0);
 	c->head++;
-	wmb();		/* the descriptor before HEAD */
+	return h;
+}
+
+static void ring_head(struct chan *c)
+{
+	wmb();		/* the descriptors before HEAD */
 	cw(c, QNTB_DMA_HEAD, c->head);
+}
+
+static struct hw_desc *post(struct chan *c, u64 src, u64 dst, u32 len,
+			    u16 flags, u8 mw)
+{
+	struct hw_desc *h = put(c, src, dst, len, flags, mw);
+
+	ring_head(c);
 	return h;
 }
 
@@ -780,10 +800,11 @@ static int do_fnreset(bool bus, u32 o, u64 off, u32 len, u32 n)
 	struct hw_desc *h[NCH];
 	u32 us = 0, i, k, cut;
 	u16 ctl = 0;
-	s64 end;
+	s64 end, stop = now_ms() + FNR_MS;
 	int ret = 0;
 
 	memset(&fnr, 0, sizeof(fnr));
+	fnr_queue = FNR_QUEUE;
 	if (!port)
 		return -ENODEV;
 	for (k = 0; k < nch; k++) {
@@ -802,18 +823,25 @@ static int do_fnreset(bool bus, u32 o, u64 off, u32 len, u32 n)
 		fnr.fail++;
 		goto out;
 	}
-	for (i = 0; i < MAX_TRIES * n && fnr.cut < n; i++) {
+	us = min(us, 20000U);
+	while (fnr.cut < n && now_ms() < stop) {
 		pci_save_state(pdev);
 		for (k = 0; k < nch; k++) {
 			memset(chans[k].dst.va, 0, len);
 			chan_start(&chans[k]);
 		}
 		pci_read_config_word(port, PCI_BRIDGE_CONTROL, &ctl);
-		/* 12 each: the reset itself takes longer to come than one copy */
-		for (k = 0; k < 12 * nch; k++)
-			h[k % nch] = post(&chans[k % nch], off + k % nch * len,
-					  chans[k % nch].dst.dma, len,
-					  F_SRC_MW, o);
+		/*
+		 * The reset takes milliseconds to come, a copy may take 50 us:
+		 * queue many, and ring once per channel. With a doorbell for
+		 * every copy the first ones are over before the last is queued.
+		 */
+		for (k = 0; k < nch; k++)
+			for (i = 0; i < fnr_queue; i++)
+				h[k] = put(&chans[k], off + k * len,
+					   chans[k].dst.dma, len, F_SRC_MW, o);
+		for (k = 0; k < nch; k++)
+			ring_head(&chans[k]);
 		udelay(get_random_u32_below(us));
 		if (bus) {
 			pci_write_config_word(port, PCI_BRIDGE_CONTROL,
@@ -849,7 +877,9 @@ static int do_fnreset(bool bus, u32 o, u64 off, u32 len, u32 n)
 		fnr.order += !!memchr_inv(chans[0].dst.va, 0x5a, len);
 		fnr.n++;
 		fnr.cut += cut;
-		us = next_us(us, cut);
+		/* some channel was through before the reset came: queue more */
+		if (cut < nch)
+			fnr_queue = min(2 * fnr_queue, (u32)NDESC);
 		cond_resched();
 	}
 out:
@@ -1004,8 +1034,8 @@ static int stat_show(struct seq_file *s, void *unused)
 	seq_printf(s, "eject %lld us button %u busy %u left %u late %u gone %u hammered %u\n",
 		   ej.us, ej.abp, ej.busy, ej.left, ej.late, ej.gone, ej.hammers);
 	seq_printf(s, "changed %u\n", changed);
-	seq_printf(s, "fnreset %u cut %u late %u wrong %u fail %u\n", fnr.n,
-		   fnr.cut, fnr.late, fnr.order, fnr.fail);
+	seq_printf(s, "fnreset %u cut %u late %u wrong %u fail %u queue %u\n",
+		   fnr.n, fnr.cut, fnr.late, fnr.order, fnr.fail, fnr_queue);
 	seq_printf(s, "read1 %u write %lld read %lld\n", rd1.n, rd1.wr_ms,
 		   rd1.rd_ms);
 	seq_printf(s, "reads %u worst %lld ms slow %u\n", reads_n,
