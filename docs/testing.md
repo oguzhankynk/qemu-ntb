@@ -7,7 +7,8 @@ NTB_IMPL=qemu scripts/run-all.sh netdev   # only tests whose name contains "netd
 ```
 
 `run-all.sh` builds what it needs, runs every test in fresh VMs and prints a
-summary. It takes about four minutes. Logs of each test are kept in
+summary: 22 cases with the QEMU device, 13 with `ntbd`, which has no fabric
+mode. It takes several minutes. Logs of each test are kept in
 `out/run-all/<test>/`.
 
 The QEMU device has two memory window paths. The default run uses the fast
@@ -32,11 +33,26 @@ one (`scripts/run-vm.sh` sets `fast-mw=on`); run the suite once more with
 | `p5-dmaengine-client` | `tests/kmod/qntb_dmaclient.ko`: the driver's dmaengine error paths |
 | `p5-reconnect` | B's QEMU is killed and started again: the link goes down and up, spads work |
 | `p7-peer-stall` | B's QEMU is stopped with `SIGSTOP`: A notices within seconds, and the link returns after `SIGCONT` (QEMU device only) |
-| `f9-dmareset` | three fabric VMs: DMA channels stopped and reset under load, after any BAR0 read nothing is written any more (see below); fabric cases run with `NTB_IMPL=qemu` only |
-| `f9-unplug-bar0`, `f9-unplug-mw` | `device_del` while the channels copy and the other vCPUs write BAR0 (fabric) or a memory window (two-node): QEMU must live on |
+| `f9-dmareset` | three fabric VMs: DMA channels stopped and reset under load, after any BAR0 read nothing is written any more (see [below](#a-fabric-of-vms)); `f8` and `f9` cases run with `NTB_IMPL=qemu` only |
+| `f9-unplug-bar0`, `f9-unplug-mw` | `device_del` while the channels copy and the other vCPUs write BAR0 (fabric) or a memory window (two-node, always with `fast-mw=off`, as mapped stores never reach the device): QEMU must live on |
 | `f9-unplug-slow`, `f9-fnreset-slow`, `f9-sysreset-slow` | removal, function reset and VM reset with chunks that rest in flight (`x-dma-chunk-delay-ms`), so that each must visibly wait for them |
 | `f8-twostall-spad` | a `PEER_SPAD` read with two stopped peers stays within (2 + 1) deadlines |
 | `p7-link-holdoff` | `p5-selftest` with the second end's `link-dwell-ms` at 110 (QEMU device only). The hold-off is shared: one end comes up first, the other when it applies that end's `STATE`, so neither loses an `ntb_perf` or `ntb_msi_test` command sent right after link-up. The case fails unless the VM log shows the option on the device |
+
+The `f` tests are for fabric mode. Those that check the Linux clients and the
+multi-port API (`f1` to `f7`) are not in `run-all.sh`; run them one by one with
+`run-fabric.sh <n>`. Use n = 3 and 4; `f1` to `f3` have also run with 8 VMs. `f6`
+and `f8` need at least three, `f8-twostall` four:
+
+| Test | What it checks |
+|---|---|
+| `f1-ports` | port numbers, and each peer's link on its own while a VM is killed, restarted or replaced |
+| `f2-tool`, `f2-windows`, `f2-msg` | `ntb_tool`: scratchpads and doorbells, memory windows, message registers, for every ordered pair of ports |
+| `f2-msgorder` | a message does not overtake the window writes before it |
+| `f3-pingpong`, `f4-msi`, `f5-perf`, `f7-transport` | the Linux clients, see [below](#linux-clients-on-a-fabric) |
+| `f6-stall`, `f6-dma` | a stopped, killed or mute VM does not hold up the others |
+| `f8-deadline`, `f8-damping`, `f8-twostall` | `call-timeout-ms` and what follows a missed deadline |
+| `f9-dmareset`, `f9-dmanet`, `f9-dmaunplug`, `f9-dmafnreset`, `f9-dmasysreset` | stop, reset and removal of the device while DMA runs |
 
 `scripts/run-migration.sh` checks that live migration is refused. It passes
 with the QEMU device. With `ntbd` it fails by design: QEMU 11.1.3 does not
@@ -129,8 +145,12 @@ device behind a PCIe root port, so it can be unplugged and the guest can
 reset the bus. The guest kernel has no hotplug driver: the test powers the
 slot off itself. `TWO_NODE=1` (N = 2) links the two devices in two-node mode
 instead of a fabric. A test may name known guest bugs in
-`out/share/known-bugs.txt` (`<regex><tab><text>`): a kernel report that
-matches one is named in an extra failure line; the run fails all the same.
+`out/share/known-bugs.txt` (`<regex><tab><not-regex><tab><text>`). The harness
+takes each kernel report in a VM log apart (header, workqueue, stack of the
+fault, stack that freed the memory); a report that matches the first pattern and
+not the second is named in an extra failure line. The run fails all the same.
+`sync/<vm>.count` holds an extended regex; the harness answers with the number
+of matching lines in that VM's log in `sync/<vm>.counted`.
 The run fails if a QEMU log shows an assertion failure or a sanitizer
 error.
 
@@ -250,9 +270,11 @@ channels copy to it: each must end within a second, and copies work after it
 has started again. With `TEST_ARGS=mute` the last VM runs with
 `x-mute-calls` instead: alive, but it answers no call. Three channels start
 a copy to it in the same moment; each must end with the peer error at the
-deadline, and the QEMU log must show that several of those calls missed
-their own deadline on one connection and that this counted as one miss (the
-peer is taken back after 1 s). Run all three with `FAST_MW=off` too:
+deadline. In every round at least one call must miss its own deadline (the
+first drop may end the others), and the peer must be taken back after 1 s: two
+late calls on one connection count as one miss. The rounds go on, 3 to 10 of
+them, until each VM has had one with two late calls; if one never has, the run
+fails as not exercised. Run all three with `FAST_MW=off` too:
 
 ```sh
 QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/mute TEST_ARGS=mute \
@@ -272,7 +294,8 @@ not load or unload. `TEST_ARGS=c` starts with the first and third VM.
 Removing `ntb_transport` can hit a use-after-free in that module (its link
 cleanup work is queued again after it was cancelled; see
 [Upstream notes](UPSTREAM-NOTES.md), section 4). The run then fails, and the
-harness names this bug in a second failure line.
+harness names this bug in a second failure line, but only if the report is about
+that work and no function of our driver is in the stack of the fault.
 
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
@@ -332,8 +355,8 @@ QNTB_OPTS_A=x-dma-no-deadline=on QNTB_OPTS_B=x-mute-calls=$M \
 ```
 
 In `tests/f9-dmareset.sh` the stopped channel's barrier is a read of
-`MAGIC` first; then of `PEER_SPAD`, of `PEER_SPAD` with no peer selected, and
-an 8-bit (invalid) read: SPEC §4 makes every BAR0 read a barrier.
+`MAGIC` first; then of `PEER_SPAD`, of `PEER_SPAD` after a write of an invalid
+`PEER_SEL` (which the device ignores), and an 8-bit (invalid) read: SPEC §4 makes every BAR0 read a barrier.
 
 `tests/f9-dmaunplug.sh` (`QMP=1 ROOT_PORT=1`; N = 2 or 3, or two-node)
 removes VM a's device with `device_del` while all its channels copy, also
@@ -349,7 +372,10 @@ out: QEMU 11.1 aborts on such an access for every PCI device with MSI-X
 
 `tests/f9-dmafnreset.sh` (`ROOT_PORT=1`) resets a's device through the
 `RESET` register and with a secondary bus reset while every channel copies:
-afterwards nothing may be written, and a copy must work after each reset.
+afterwards nothing may be written, and a copy must work after each reset. Each
+part goes on until enough copies were cut off by a reset, for at most 90 s, and
+queues more copies per round if a channel was through before the reset. If
+there were too few it fails with "too few copies cut off".
 `tests/f9-dmasysreset.sh` (`QMP=1`) resets the whole VM three times the
 same way; the host then watches the copy buffers for 1 s. On a normal device
 a copy is mostly over before these return. `QNTB_OPTS_A=x-dma-chunk-delay-ms=3`
@@ -383,6 +409,21 @@ knows, for example, that the devices run with `msg=off`.
 test may write `out/share/expect-log.txt` (lines of `<vm> <regex>`); the
 run fails unless that VM's QEMU log matches each one, k times if the line is
 given k times.
+
+### Linux clients on a fabric
+
+What the unmodified clients of Linux 7.3.6 do with three or more ports. The
+limits are in the clients: they were written for one peer or for NTB switches
+with another window layout.
+
+| Client | On a fabric | Test |
+|---|---|---|
+| `ntb_tool` | all operations, for every peer | `f1`, `f2` |
+| `ntb_pingpong` | works; each port pings the next | `f3` |
+| `ntb_msi` | works | `f4` |
+| `ntb_msi_test` | mixes up port number and peer index, so at port P the peer with index P never becomes ready; works once that is fixed | `f4` |
+| `ntb_perf` | uses the same outbound window for every peer, so a test can fail or write into the wrong VM's buffer, also with two ports; do not rely on it. Without message registers it needs 3 scratchpads per port | `f5` |
+| `ntb_transport`, `ntb_netdev` | two ports only | `f7` |
 
 ## Writing a test
 
