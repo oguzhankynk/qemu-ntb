@@ -174,7 +174,7 @@ enum {
     QNTB_MSG_SPAD_RD,       /* QntbSpadRd -> RESP with 4 bytes */
     QNTB_MSG_SYNC,          /* QntbCall -> RESP */
     QNTB_MSG_RESP,          /* QntbResp + data */
-    QNTB_MSG_PING,          /* - : keepalive, sent every QNTB_PING_MS */
+    QNTB_MSG_PING,          /* - : after QNTB_PING_MS without a message */
     QNTB_MSG_GRANT,         /* QntbGrant + a file descriptor: map this */
     QNTB_MSG_REVOKE,        /* QntbRevoke: stop using the mapping now */
     QNTB_MSG_MSG_WR,        /* QntbMsgWr: fabric, a message register write */
@@ -4711,7 +4711,8 @@ static void qntb_peer_db(QntbState *s, uint64_t bits)
 
 /*
  * Under lock: the peer that PEER_SPAD reaches. Two-node mode: the peer;
- * fabric mode: the one PEER_SEL selects, NULL if it selects none.
+ * fabric mode: the one PEER_SEL selects, NULL if it selects none (can't
+ * happen: qntb_reg_write() ignores an invalid PEER_SEL).
  */
 static QntbPeer *qntb_spad_peer(QntbState *s)
 {

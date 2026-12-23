@@ -23,12 +23,13 @@
  *     abort <ch> <o> <off> <len> <n> [<read>]
  *           stop or reset the channel in the middle of a copy from the
  *           window. After a BAR0 read nothing may be written any more (read
- *           0: MAGIC, 1: PEER_SPAD of peer 0, 2: PEER_SPAD with no peer
- *           selected, fabric mode only, 3: 8 bits, an invalid access); and
- *           without one, what the channel does next must come after the
- *           abandoned copy. Until n copies were cut off (those that end
- *           before the stop do not count), at most MAX_TRIES * n rounds.
- *           len is one chunk: a late one is seen in its last 4 KiB
+ *           0: MAGIC, 1: PEER_SPAD of peer 0, 2: PEER_SPAD after an invalid
+ *           PEER_SEL, which is ignored: the peer selected before, fabric mode
+ *           only, 3: 8 bits, an invalid access); and without one, what the
+ *           channel does next must come after the abandoned copy. Until n
+ *           copies were cut off (those that end before the stop do not count),
+ *           at most MAX_TRIES * n rounds. len is one chunk: a late one is seen
+ *           in its last 4 KiB
  *     bme <o> <off> <len> <n>
  *           all channels copy from window o, channel c at off + c * len;
  *           clear BME in the middle: nothing may be written after that.

@@ -9,8 +9,8 @@
 #   the channel must come after the abandoned chunk. The load must go on
 #   undisturbed, with correct data. Channel 0 first, then channel 3, with a
 #   read of MAGIC; then again with the other reads that must do as well:
-#   PEER_SPAD (also with no peer selected, in fabric mode) and an invalid
-#   (8-bit) access.
+#   PEER_SPAD (in fabric mode also after an invalid PEER_SEL, a write that
+#   the device ignores) and an invalid (8-bit) access.
 # - bme: one VM after the other (its own BME = 0 also refuses the peers' DMA)
 #   clears BME while all its channels copy, until 200 were cut off: when the
 #   config write is done nothing may be written any more, by any channel.
@@ -63,7 +63,7 @@ barrier up
 field() { echo "$1" | awk -v n="$2" '{ for (i = 1; i < NF; i++) if ($i == n) { print $(i + 1); exit } }'; }
 
 # ---- abort under load: low window o reaches pidx o. <channel to stop> <read>
-READS="MAGIC PEER_SPAD PEER_SPAD-of-no-peer 8-bit"
+READS="MAGIC PEER_SPAD PEER_SPAD-after-an-invalid-PEER_SEL 8-bit"
 abort_on() {
     W="abort $1, $(echo $READS | cut -d' ' -f$(($2 + 1)))"
     for c in 0 1 2 3; do
