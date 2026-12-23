@@ -2,7 +2,8 @@
 
 A virtual PCIe NTB (Non-Transparent Bridge) for QEMU. Two VMs get what two
 hosts get from an NTB adapter: memory windows into each other's RAM,
-doorbells, scratchpads and a DMA engine. The Linux NTB stack runs on it
+doorbells, scratchpads and a DMA engine. Up to eight VMs can share one NTB, like
+the ports of an NTB switch. The Linux NTB stack runs on it
 unmodified.
 
 ```sh
@@ -44,6 +45,7 @@ bug detectors switched on.
 | `ntb_perf` | CPU and DMA paths |
 | `ntb_msi` | interrupts forwarded through a memory window |
 | `tools/testing/selftests/ntb/ntb_test.sh` | passes |
+| Three to eight VMs on one [fabric](getting-started.md#a-fabric-of-vms) | `ntb_tool`, `ntb_pingpong` and `ntb_msi` work; `ntb_netdev` and `ntb_perf` do not go beyond one peer ([details](testing.md#linux-clients-on-a-fabric)) |
 
 ## Two implementations
 
@@ -52,10 +54,11 @@ bug detectors switched on.
 | What | A PCI device built into QEMU (`-device qntb`) | A vfio-user server for stock QEMU |
 | QEMU | 11.1.3 with a two-line build patch | stock QEMU with the vfio-user client (tested: 11.1.3) |
 | MSI forwarding (`ntb_msi`) | yes | no |
+| More than two VMs on one device ([fabric](qemu-device.md#connecting-a-fabric-of-vms)) | 2 to 8 | no |
 | CPU access to the peer through a window | mapped directly (KVM, shared RAM) | one message per access |
 | Live migration | blocked, as it should be | not blocked (QEMU bug) |
 
-Both follow the same [specification](SPEC.md) and pass the same tests. Use
+Both follow the same [specification](SPEC.md) and pass the same two-VM tests. Use
 the QEMU device unless you cannot rebuild QEMU.
 
 ## Next steps

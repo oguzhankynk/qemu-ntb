@@ -149,6 +149,41 @@ cat spad0                     # VM b: 0x1234
 For an interactive two-VM demo with networking over the link, run
 `NTB_IMPL=qemu scripts/demo.sh` (needs tmux).
 
+## A fabric of VMs
+
+More than two VMs can share one NTB, like the ports of an NTB switch. With
+`FABRIC=<dir>:<port>:<ports>` instead of a socket, `run-vm.sh` starts a VM with
+one port of such a fabric (QEMU device only). For three VMs, in three terminals:
+
+```sh
+mkdir -p /tmp/ntb-fabric
+FABRIC=/tmp/ntb-fabric:0:3 NTB_IMPL=qemu scripts/run-vm.sh a    # terminal 1
+FABRIC=/tmp/ntb-fabric:1:3 NTB_IMPL=qemu scripts/run-vm.sh b    # terminal 2
+FABRIC=/tmp/ntb-fabric:2:3 NTB_IMPL=qemu scripts/run-vm.sh c    # terminal 3
+```
+
+For a fourth VM, start all of them with `:4` and add port 3. Load the driver and
+`ntb_tool` and enable the link in each guest as above. `ntb_tool` now shows
+`peer0` and `peer1`, the other ports in ascending order:
+
+```sh
+cat port                      # VM c: 2
+cat peer0/port peer1/port     # VM c: 0 and 1
+cat peer1/link                # Y once VM b has enabled its link
+echo 0x1234 > peer1/spad0     # VM c writes to VM b
+cat spad0                     # VM b: 0x1234
+```
+
+Every VM has windows to every other one, but each window reaches one fixed peer
+([SPEC §14.4](SPEC.md#144-memory-windows)). Which Linux clients work with more
+than two ports is listed in [Testing](testing.md#linux-clients-on-a-fabric).
+
+A test in a fabric runs like this (`make -C tests/kmod` first):
+
+```sh
+NTB_IMPL=qemu scripts/run-fabric.sh 3 tests/f1-ports.sh
+```
+
 ## Running VMs by hand
 
 Without the helper scripts, a VM needs only the device:
@@ -159,14 +194,16 @@ qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 1G \
     -device qntb,socket=/tmp/ntb.sock,server=on      # the other VM: no server=on
 ```
 
-See [The QEMU device](qemu-device.md) for all properties.
+See [The QEMU device](qemu-device.md) for all properties, and for a
+[fabric](qemu-device.md#connecting-a-fabric-of-vms).
 
 ## Helper scripts
 
 `run-vm.sh` takes these environment variables: `NTB_IMPL` (`qemu` or `ntbd`),
 `QNTB_OPTS` (extra device properties, e.g. `msi-fwd=off`), `QNTB_OPTS_A` and
 `QNTB_OPTS_B` (properties for one VM's ends), `QNTB_OPTS_END<k>` (for the
-k-th end of a VM, from 1), `KERNEL`,
+k-th end of a VM, from 1), `FABRIC` (see [above](#a-fabric-of-vms)), `FAST_MW`
+(`on` by default; `off` for the message path), `KERNEL`,
 `INITRD` (another kernel or initramfs, e.g. a KASAN build), `KAPPEND` (extra
 kernel command line), `MEM`, `SMP` (vCPUs per guest, default 2), and
 `NO_SHARE=1` (no 9p share; 9p blocks migration). `mkinitramfs.sh` takes
