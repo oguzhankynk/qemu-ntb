@@ -32,6 +32,10 @@ one (`scripts/run-vm.sh` sets `fast-mw=on`); run the suite once more with
 | `p5-dmaengine-client` | `tests/kmod/qntb_dmaclient.ko`: the driver's dmaengine error paths |
 | `p5-reconnect` | B's QEMU is killed and started again: the link goes down and up, spads work |
 | `p7-peer-stall` | B's QEMU is stopped with `SIGSTOP`: A notices within seconds, and the link returns after `SIGCONT` (QEMU device only) |
+| `f9-dmareset` | three fabric VMs: DMA channels stopped and reset under load, after any BAR0 read nothing is written any more (see below); fabric cases run with `NTB_IMPL=qemu` only |
+| `f9-unplug-bar0`, `f9-unplug-mw` | `device_del` while the channels copy and the other vCPUs write BAR0 (fabric) or a memory window (two-node): QEMU must live on |
+| `f9-unplug-slow`, `f9-fnreset-slow`, `f9-sysreset-slow` | removal, function reset and VM reset with chunks that rest in flight (`x-dma-chunk-delay-ms`), so that each must visibly wait for them |
+| `f8-twostall-spad` | a `PEER_SPAD` read with two stopped peers stays within (2 + 1) deadlines |
 | `p7-link-holdoff` | `p5-selftest` with the second end's `link-dwell-ms` at 110 (QEMU device only). The hold-off is shared: one end comes up first, the other when it applies that end's `STATE`, so neither loses an `ntb_perf` or `ntb_msi_test` command sent right after link-up. The case fails unless the VM log shows the option on the device |
 
 `scripts/run-migration.sh` checks that live migration is refused. It passes
@@ -114,8 +118,19 @@ directory and points the symlink there, so a lower port replaces a
 connection that is still live. The old lock file is removed, which
 defeats the duplicate-port check on purpose. The VM must not be port 0;
 the stopped QEMU is killed `REPLACE_KILL_S` seconds later.
-`sync/<vm>.stop` stops the QEMU (SIGSTOP; `sync/<vm>.paused` follows) and
+`sync/<vm>.stop` stops the QEMU (SIGSTOP; `sync/<vm>.paused` follows; a
+number in the file delays the SIGSTOP by that many ms) and
 `sync/<vm>.cont` lets it run again (`sync/<vm>.resumed`).
+With `QMP=1` every QEMU gets two QMP sockets, and `sync/<vm>.unplug` or
+`sync/<vm>.sysreset` makes `scripts/qmp-request.py` remove that VM's device
+(`device_del`) or reset the VM; it times that and writes the result to
+`sync/<vm>.unplugged` or `sync/<vm>.sysreset-done`. `ROOT_PORT=1` puts the
+device behind a PCIe root port, so it can be unplugged and the guest can
+reset the bus. The guest kernel has no hotplug driver: the test powers the
+slot off itself. `TWO_NODE=1` (N = 2) links the two devices in two-node mode
+instead of a fabric. A test may name known guest bugs in
+`out/share/known-bugs.txt` (`<regex><tab><text>`): a kernel report that
+matches one is named in an extra failure line; the run fails all the same.
 The run fails if a QEMU log shows an assertion failure or a sanitizer
 error.
 
@@ -229,9 +244,20 @@ running copy patterns to each other and to the last one, on separate channels
 to it must end with the peer error within the call deadline, and no other
 channel may stand still for half a second; after `.cont`, copies to it work
 again. In a second round the guest reads BAR0 meanwhile: no read may take
-more than two deadlines. With `TEST_ARGS=kill` the VM is killed while three
+more than 3 s (the stopped peer is given up after 2 s of silence, before its
+deadline). With `TEST_ARGS=kill` the VM is killed while three
 channels copy to it: each must end within a second, and copies work after it
-has started again. Run both with `FAST_MW=off` too.
+has started again. With `TEST_ARGS=mute` the last VM runs with
+`x-mute-calls` instead: alive, but it answers no call. Three channels start
+a copy to it in the same moment; each must end with the peer error at the
+deadline, and the QEMU log must show that several of those calls missed
+their own deadline on one connection and that this counted as one miss (the
+peer is taken back after 1 s). Run all three with `FAST_MW=off` too:
+
+```sh
+QNTB_OPTS_C=x-mute-calls=$PWD/out/share/sync/mute TEST_ARGS=mute \
+    scripts/run-fabric.sh 3 tests/f6-dma.sh
+```
 
 `tests/f7-transport.sh` records what the stock `ntb_transport` and
 `ntb_netdev` do on a fabric. They are made for one peer. With two ports that
@@ -243,6 +269,10 @@ the other's peer 0 (a and b, but not a and c); once a third port joins, the
 network goes down on all of them, and it comes back when that port leaves. The
 test logs this as `INFO` and fails only on a kernel bug or if a module does
 not load or unload. `TEST_ARGS=c` starts with the first and third VM.
+Removing `ntb_transport` can hit a use-after-free in that module (its link
+cleanup work is queued again after it was cancelled; see
+[Upstream notes](UPSTREAM-NOTES.md), section 4). The run then fails, and the
+harness names this bug in a second failure line.
 
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
@@ -300,6 +330,40 @@ M=$PWD/out/share/sync/mute
 QNTB_OPTS_A=x-dma-no-deadline=on QNTB_OPTS_B=x-mute-calls=$M \
     QNTB_OPTS_C=x-mute-calls=$M scripts/run-fabric.sh 3 tests/f9-dmanet.sh
 ```
+
+In `tests/f9-dmareset.sh` the stopped channel's barrier is a read of
+`MAGIC` first; then of `PEER_SPAD`, of `PEER_SPAD` with no peer selected, and
+an 8-bit (invalid) read: SPEC §4 makes every BAR0 read a barrier.
+
+`tests/f9-dmaunplug.sh` (`QMP=1 ROOT_PORT=1`; N = 2 or 3, or two-node)
+removes VM a's device with `device_del` while all its channels copy, also
+with a stopped peer (`TEST_ARGS=stall`). QEMU must live on, the removal must
+not wait longer than the deadlines allow, the peers must see the link go
+down, and nothing may be written to a's buffers afterwards. With
+`TEST_ARGS=healthy,busy,<what>` the other vCPUs access the device without a
+pause meanwhile (`bar0r`, `bar0w`: a register; `mwr`, `mww`: a window). A
+vCPU that found the region just before the removal does its access just
+after it; run it with `SMP=4`. The MSI-X table (`msixr`, `msixw`) is left
+out: QEMU 11.1 aborts on such an access for every PCI device with MSI-X
+(`hw/pci/msix.c`).
+
+`tests/f9-dmafnreset.sh` (`ROOT_PORT=1`) resets a's device through the
+`RESET` register and with a secondary bus reset while every channel copies:
+afterwards nothing may be written, and a copy must work after each reset.
+`tests/f9-dmasysreset.sh` (`QMP=1`) resets the whole VM three times the
+same way; the host then watches the copy buffers for 1 s. On a normal device
+a copy is mostly over before these return. `QNTB_OPTS_A=x-dma-chunk-delay-ms=3`
+(30 for the VM reset, which takes longer) makes every chunk rest in flight,
+so a device that does not wait for it writes late. A VM reset with a stopped
+peer and `fast-mw=on` shows nothing either way: the waiting chunk goes to a
+closed window, so no data could arrive late.
+
+`tests/f8-twostall.sh` (four VMs) stops c and d with traffic they owe a, then
+times one BAR0 read: at most (2 + 1) deadlines. With
+`TEST_ARGS=spad` the read is a `PEER_SPAD` read that asks d, after waiting
+in its barrier for c (a DMA chunk, or a SYNC too). Run it with
+`QNTB_OPTS=call-timeout-ms=500` too: with the default the 2 s silence rule
+ends the waits first.
 
 `tests/f2-msgorder.sh` checks that a message does not overtake the window
 writes before it: the sender fills 4 KiB with the round number and sends

@@ -20,6 +20,7 @@ gcc -O2 -static -Wall -Wextra -o "$ROOT/tests/tools/tcpblast" "$ROOT/tests/tools
 # name | runner | test | environment [| a regex the VM logs must match]
 #   pair:   two VMs (scripts/run-pair.sh)
 #   single: both ends in one VM, loopback (scripts/run-single.sh)
+#   fabric:<N>: N VMs (scripts/run-fabric.sh), also TWO_NODE=1 with N = 2
 CASES=(
     "p2-basic|pair|tests/p2-basic.sh|"
     "p2-pingpong|pair|tests/p2-pingpong.sh|"
@@ -36,6 +37,13 @@ CASES=(
     "p5-reconnect|reconnect|tests/p5-reconnect.sh|"
     "p7-peer-stall|stall|tests/p7-peer-stall.sh|"
     "p7-link-holdoff|single|tests/p5-selftest.sh|TIMEOUT=600 QNTB_OPTS_END2=link-dwell-ms=110|-device qntb,.*link-dwell-ms=110"
+    "f9-dmareset|fabric:3|tests/f9-dmareset.sh|"
+    "f9-unplug-bar0|fabric:3|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 SMP=4 TEST_ARGS=healthy,busy,bar0w"
+    "f9-unplug-mw|fabric:2|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 SMP=4 TWO_NODE=1 QNTB_OPTS=call-timeout-ms=1000 TEST_ARGS=healthy,busy,mww"
+    "f9-unplug-slow|fabric:3|tests/f9-dmaunplug.sh|QMP=1 ROOT_PORT=1 QNTB_OPTS_A=x-dma-chunk-delay-ms=3|-device qntb,.*x-dma-chunk-delay-ms=3"
+    "f9-fnreset-slow|fabric:2|tests/f9-dmafnreset.sh|ROOT_PORT=1 QNTB_OPTS_A=x-dma-chunk-delay-ms=3|-device qntb,.*x-dma-chunk-delay-ms=3"
+    "f9-sysreset-slow|fabric:2|tests/f9-dmasysreset.sh|QMP=1 QNTB_OPTS_A=x-dma-chunk-delay-ms=30|-device qntb,.*x-dma-chunk-delay-ms=30"
+    "f8-twostall-spad|fabric:4|tests/f8-twostall.sh|QNTB_OPTS=call-timeout-ms=500 TEST_ARGS=spad"
 )
 
 fails=0
@@ -43,13 +51,17 @@ printf '%-20s %-6s %s\n' TEST RESULT DETAILS
 for c in "${CASES[@]}"; do
     IFS='|' read -r name runner test envs logpat <<< "$c"
     [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]] && continue
-    # p7-* tests need the QEMU-internal device
-    if [[ "$name" == p7-* ]] && [ "${NTB_IMPL:-ntbd}" != qemu ]; then
+    # p7-* and fabric tests need the QEMU-internal device
+    if [[ "$name" == p7-* || "$runner" == fabric:* ]] && [ "${NTB_IMPL:-ntbd}" != qemu ]; then
         printf '%-20s %-6s %s\n' "$name" SKIP "needs NTB_IMPL=qemu"
         continue
     fi
     start=$(date +%s)
-    env TIMEOUT=300 $envs "$ROOT/scripts/run-$runner.sh" "$test" > "$OUT/$name.log" 2>&1
+    if [[ "$runner" == fabric:* ]]; then
+        env TIMEOUT=300 $envs "$ROOT/scripts/run-fabric.sh" "${runner#fabric:}" "$test" > "$OUT/$name.log" 2>&1
+    else
+        env TIMEOUT=300 $envs "$ROOT/scripts/run-$runner.sh" "$test" > "$OUT/$name.log" 2>&1
+    fi
     rc=$?
     # Keep every case's logs in its own directory
     rm -rf "$OUT/$name"; mkdir -p "$OUT/$name"
