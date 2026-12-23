@@ -15,10 +15,22 @@
 #   After SIGCONT the link comes back and copies to the victim work.
 # - reads: the same, while the guest reads BAR0 all the time. A read waits for
 #   the victim, with the BQL held, so the guest can't feed its channels
-#   either; no read may take more than (1 stalled peer + 1) deadlines.
+#   either. A stopped victim is given up after 2 s of silence, and one read
+#   pays that once: none may take more than 3 s. (The deadline itself can't
+#   show here; TEST_ARGS=mute does that for channels, f8-deadline.sh and
+#   f8-twostall.sh for reads.)
 # TEST_ARGS=kill: the victim's QEMU is killed while three channels copy to it:
 #   each must end with the peer error within 1 s, the fourth goes on. Then the
 #   victim starts again, and copies to it work.
+# TEST_ARGS=mute: the victim runs with the test-only property x-mute-calls and
+#   answers no call for a while, but its keepalives go on. Three times, three
+#   channels start a copy into its closed high window in the same moment:
+#   every one must end with the peer error at the deadline, and the fourth
+#   goes on. Several calls then miss their own deadline on one connection,
+#   which counts as one miss: the victim is taken back after 1 s, not later,
+#   each time (it answers in between). The QEMU log must say both.
+#   Run: QNTB_OPTS_<last VM>=x-mute-calls=<abs path of out/share>/sync/mute
+#        TEST_ARGS=mute scripts/run-fabric.sh <N> tests/f6-dma.sh
 #
 # The peer error is 4. A copy through the mapping (fast-mw) that is cut off in
 # the middle may also say 3, "the window closed": the mapping goes before the
@@ -47,7 +59,7 @@ for v in $ALL; do [ "$v" = "$ME" ] && P=$N; N=$((N + 1)); LAST=$v; done
 NP=$((N - 1)); K=$((2 * NP)); FIRST=${ALL%% *}
 port_of() { if [ "$1" -lt "$P" ]; then echo "$1"; else echo $(($1 + 1)); fi; }
 me_at() { if [ "$P" -lt "$1" ]; then echo "$P"; else echo $((P - 1)); fi; }   # our pidx at port $1
-DL=2500
+DL=2500; READ_MAX=3000
 log "fabric: $ME port $P of $N boot $BOOT, victim $LAST, ${MODE:-stop}, fast-mw $FAST"
 [ $N -ge 3 ] && [ $N -le 4 ] || { fail "needs N = 3 or 4"; log "RESULT: $FAILS failures"; exit 0; }
 
@@ -73,6 +85,7 @@ i=0; while [ $i -lt $NP ]; do
     i=$((i + 1))
 done
 
+MUTES="mute1 mute2 mute3"
 SZ=131072               # two chunks a copy on the message path
 VI=$((NP - 1))          # the victim's pidx (it has the highest port) and low window
 HI=$((K - 1 - VI))      # its high window, closed
@@ -110,9 +123,10 @@ if [ "$ME" = "$LAST" ]; then
         barrier checked
     else
         barrier up
-        for r in engine reads; do
-            wait_file $SYNC/resumed-$r 300 || fail "$r: never continued"
-            up_all "$r: after SIGCONT"
+        [ "$MODE" = mute ] && { ROUNDS=$MUTES; go=unmuted; } || { ROUNDS="engine reads"; go=resumed; }
+        for r in $ROUNDS; do
+            wait_file $SYNC/$go-$r 300 || fail "$r: never $go"
+            up_all "$r: $go"
             barrier up-$r
             barrier checked-$r
         done
@@ -144,16 +158,16 @@ wait_ended() {
     done
     sleep 1
 }
-check_victim() {        # <what> <limit ms>
+check_victim() {        # <what> <limit ms> [<least ms>]
     for c in $VCH; do
         s=$(line "ch $c"); e=$(field "$s" err); w=$(field "$s" waited)
         case "$s" in *" error "*) ok=1 ;; *) ok=0 ;; esac
         [ "$e" = 4 ] || { [ "$e" = 3 ] && [ "$FAST" = on ]; } || ok=0
         # the copy into the closed window is always a call
         [ $c = 3 ] && [ "$MODE" != kill ] && [ "$e" != 4 ] && ok=0
-        [ $ok = 1 ] && [ "$w" -le $2 ] && [ "$(field "$s" bad)" = 0 ] &&
+        [ $ok = 1 ] && [ "$w" -le $2 ] && [ "$w" -ge ${3:-0} ] && [ "$(field "$s" bad)" = 0 ] &&
             pass "$1: channel $c to the victim ended with error $e, $w ms after its last copy" ||
-            fail "$1: channel $c to the victim, want the peer error within $2 ms: $s"
+            fail "$1: channel $c to the victim, want the peer error after ${3:-0} to $2 ms: $s"
     done
 }
 check_others() {        # <what> <longest gap allowed, ms; 0: only log it>
@@ -196,6 +210,38 @@ if [ "$MODE" = kill ]; then
     finish
 fi
 
+if [ "$MODE" = mute ]; then
+    VPORT=$((N - 1)); VCH="1 2 3"; OTHERS=0
+    for r in $MUTES; do
+        cmd start 0 0 0 $SZ 0
+        sleep 0.5
+        cmd mark
+        cmd hold
+        for c in $VCH; do cmd start $c $HI $((c * 65536)) 4096 1; done
+        if gather loaded-$r; then touch $SYNC/mute $SYNC/muted-$r; fi
+        wait_file $SYNC/muted-$r 100 || fail "$r: no mute"
+        sleep 0.3
+        cmd release
+        wait_ended
+        check_victim $r $((DL + 500)) $((DL - 100))
+        check_others $r 500
+        if gather measured-$r; then rm -f "${SYNC:?}/mute"; touch $SYNC/unmuted-$r; fi
+        wait_file $SYNC/unmuted-$r 100 || fail "$r: the mute did not end"
+        echo "$ME port $VPORT missed a call deadline, taken back in (1000|[0-9]{1,3}) ms" >> $SHARE/expect-log.txt
+        for c in 1 2; do
+            echo "$ME peer port $VPORT did not answer MW_WR within call-timeout-ms" >> $SHARE/expect-log.txt
+        done
+        up_all "$r: unmuted"
+        stop_load
+        barrier up-$r
+        # with calls: the victim answers, so that its damping starts over
+        [ "$(cat $D/peer$VI/spad0)" = 0xffffffff ] && fail "$r: the victim does not answer again"
+        check_copy "$r: unmuted" $VI
+        barrier checked-$r
+    done
+    finish
+fi
+
 for r in engine reads; do
     start_load
     if gather loaded-$r; then
@@ -212,9 +258,9 @@ for r in engine reads; do
         check_victim $r $((2 * DL + 500))
         check_others $r 0
         s=$(line reads); w=$(field "$s" worst)
-        [ $w -le $((2 * DL + 500)) ] && [ $(field "$s" slow) -le 2 ] &&
+        [ $w -le $READ_MAX ] && [ $(field "$s" slow) -le 2 ] &&
             pass "reads: the longest BAR0 read took $w ms, $(field "$s" slow) over 200 ms" ||
-            fail "reads: $s, want at most $((2 * DL + 500)) ms and 2 slow ones"
+            fail "reads: $s, want at most $READ_MAX ms and 2 slow ones"
     else
         cmd start 3 $HI 0 $SZ 1
         VCH="2 3"
