@@ -368,6 +368,7 @@ static int flood_thread(void *data)
 	c->waited_ms = c->end_ms - div_s64(c->last_us, 1000);
 	if (!strcmp(end, "error"))
 		c->err = cr(c, QNTB_DMA_ERR_INFO);
+	/* the results before the state, for stat_show */
 	smp_store_release(&c->state, end);
 	while (!kthread_should_stop())
 		msleep(20);
@@ -738,7 +739,7 @@ static int do_eject(u32 ms, u32 quiet, const char *what)
 		return -ETIMEDOUT;
 	if (quiet) {
 		WRITE_ONCE(hush, true);
-		udelay(20);			/* a post() in progress */
+		usleep_range(20, 40);		/* a post() in progress */
 	}
 	for (k = 0; k < nch; k++)
 		ej.busy += flooding(&chans[k]) &&
