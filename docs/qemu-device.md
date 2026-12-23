@@ -66,8 +66,8 @@ the NTB API (`ntb_peer_port_count()` and so on). For N ports the device has
 ## Fast memory windows
 
 By default every access through a memory window is a message, which is
-slow. For speed, turn on `fast-mw` on both ends (in a fabric, on all ports), give each VM shared RAM and
-run with KVM:
+slow. For speed, turn on `fast-mw` on both ends (in a fabric, on all ports),
+give each VM shared RAM and run with KVM:
 
 ```sh
 qemu-system-x86_64 -accel kvm ... \
@@ -142,7 +142,9 @@ window writes) are posted: they are queued and the vCPU continues. Reads
 from the peer wait for an answer. Every read of the control BAR first
 exchanges a SYNC message with the peer; this gives the barrier the
 specification relies on (SPEC §4): after a BAR0 read returns, everything
-this end sent before has reached the peer.
+this end sent before has reached the peer. In a fabric the read does so only
+with the peers that may not have handled everything yet (see
+[Barrier](protocol.md#barrier)).
 
 These threads of the device do the work outside the vCPUs. In a fabric there
 is one rx and one tx thread per peer:
@@ -234,4 +236,4 @@ Measured with the test suite on a laptop (KVM, debug guest kernel); see
   watchdogs (hard lockup 10 s, soft lockup 20 s, RCU stall 21 s) allow this;
   for guests with a `watchdog_thresh` of 1-2 s or short expedited RCU stall
   timeouts, lower `call-timeout-ms` (SPEC Annex A gives the worst case).
-- Two ends per link; no multi-port topologies.
+- Two-node mode has two ends per link; use a fabric for more.

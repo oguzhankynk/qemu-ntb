@@ -153,7 +153,8 @@ For an interactive two-VM demo with networking over the link, run
 
 More than two VMs can share one NTB, like the ports of an NTB switch. With
 `FABRIC=<dir>:<port>:<ports>` instead of a socket, `run-vm.sh` starts a VM with
-one port of such a fabric (QEMU device only). For three VMs, in three terminals:
+one port of such a fabric (QEMU device only). Fabric mode is newer than release
+1.2.0: build from source, or use a later release. For three VMs, in three terminals:
 
 ```sh
 mkdir -p /tmp/ntb-fabric
@@ -200,8 +201,8 @@ See [The QEMU device](qemu-device.md) for all properties, and for a
 ## Helper scripts
 
 `run-vm.sh` takes these environment variables: `NTB_IMPL` (`qemu` or `ntbd`),
-`QNTB_OPTS` (extra device properties, e.g. `msi-fwd=off`), `QNTB_OPTS_A` and
-`QNTB_OPTS_B` (properties for one VM's ends), `QNTB_OPTS_END<k>` (for the
+`QNTB_OPTS` (extra device properties, e.g. `msi-fwd=off`), `QNTB_OPTS_<VM>`
+(properties for one VM's ends, e.g. `QNTB_OPTS_A`), `QNTB_OPTS_END<k>` (for the
 k-th end of a VM, from 1), `FABRIC` (see [above](#a-fabric-of-vms)), `FAST_MW`
 (`on` by default; `off` for the message path), `KERNEL`,
 `INITRD` (another kernel or initramfs, e.g. a KASAN build), `KAPPEND` (extra

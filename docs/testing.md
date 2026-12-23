@@ -39,9 +39,9 @@ one (`scripts/run-vm.sh` sets `fast-mw=on`); run the suite once more with
 | `f8-twostall-spad` | a `PEER_SPAD` read with two stopped peers stays within (2 + 1) deadlines |
 | `p7-link-holdoff` | `p5-selftest` with the second end's `link-dwell-ms` at 110 (QEMU device only). The hold-off is shared: one end comes up first, the other when it applies that end's `STATE`, so neither loses an `ntb_perf` or `ntb_msi_test` command sent right after link-up. The case fails unless the VM log shows the option on the device |
 
-The `f` tests are for fabric mode. Those that check the Linux clients and the
-multi-port API (`f1` to `f7`) are not in `run-all.sh`; run them one by one with
-`run-fabric.sh <n>`. Use n = 3 and 4; `f1` to `f3` have also run with 8 VMs. `f6`
+The `f` tests are for fabric mode. `run-all.sh` runs only the `f8` and `f9`
+cases in the table above; run the others, and the other modes of these, one by
+one with `run-fabric.sh <n>`. Use n = 3 and 4; `f1` to `f3` have also run with 8 VMs. `f6`
 and `f8` need at least three, `f8-twostall` four:
 
 | Test | What it checks |
@@ -295,7 +295,8 @@ Removing `ntb_transport` can hit a use-after-free in that module (its link
 cleanup work is queued again after it was cancelled; see
 [Upstream notes](UPSTREAM-NOTES.md), section 4). The run then fails, and the
 harness names this bug in a second failure line, but only if the report is about
-that work and no function of our driver is in the stack of the fault.
+that work and no function of our driver is in the stack of the fault or of the
+free.
 
 `tests/f8-deadline.sh` (three VMs or more) checks `call-timeout-ms`. The
 last VM runs with the test-only property `x-mute-calls`; while it is
@@ -356,7 +357,8 @@ QNTB_OPTS_A=x-dma-no-deadline=on QNTB_OPTS_B=x-mute-calls=$M \
 
 In `tests/f9-dmareset.sh` the stopped channel's barrier is a read of
 `MAGIC` first; then of `PEER_SPAD`, of `PEER_SPAD` after a write of an invalid
-`PEER_SEL` (which the device ignores), and an 8-bit (invalid) read: SPEC §4 makes every BAR0 read a barrier.
+`PEER_SEL` (which the device ignores), and an 8-bit (invalid) read: SPEC §4
+makes every BAR0 read a barrier.
 
 `tests/f9-dmaunplug.sh` (`QMP=1 ROOT_PORT=1`; N = 2 or 3, or two-node)
 removes VM a's device with `device_del` while all its channels copy, also
@@ -422,7 +424,7 @@ with another window layout.
 | `ntb_pingpong` | works; each port pings the next | `f3` |
 | `ntb_msi` | works | `f4` |
 | `ntb_msi_test` | mixes up port number and peer index, so at port P the peer with index P never becomes ready; works once that is fixed | `f4` |
-| `ntb_perf` | uses the same outbound window for every peer, so a test can fail or write into the wrong VM's buffer, also with two ports; do not rely on it. Without message registers it needs 3 scratchpads per port | `f5` |
+| `ntb_perf` | mixes up window indexes, so do not rely on it. With three or more ports a test can fail or write into the wrong VM's buffer; on a fabric of two ports the test from port 0 to port 1 does not start. In two-node mode, where every index is 0, it works (`p4-perf`). Without message registers it needs 3 scratchpads per port | `f5` |
 | `ntb_transport`, `ntb_netdev` | two ports only | `f7` |
 
 ## Writing a test

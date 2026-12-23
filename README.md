@@ -71,7 +71,7 @@ The device is not tied to any real chip. It follows an open
 | `ntb_perf` | CPU and DMA paths |
 | `ntb_msi` | interrupts forwarded through a memory window |
 | `tools/testing/selftests/ntb/ntb_test.sh` | passes |
-| Three to eight VMs on one [fabric](docs/getting-started.md#a-fabric-of-vms) | `ntb_tool`, `ntb_pingpong` and `ntb_msi` work; `ntb_netdev` and `ntb_perf` do not go beyond one peer ([details](docs/testing.md#linux-clients-on-a-fabric)) |
+| Three to eight VMs on one [fabric](docs/getting-started.md#a-fabric-of-vms) | `ntb_tool`, `ntb_pingpong` and `ntb_msi` work; `ntb_netdev` works between two ports only, and `ntb_perf` is not reliable on a fabric ([details](docs/testing.md#linux-clients-on-a-fabric)) |
 
 With fast memory windows (`fast-mw=on`, the default of the scripts) the
 peer's RAM is mapped behind the window, so CPU stores run at memory speed;
