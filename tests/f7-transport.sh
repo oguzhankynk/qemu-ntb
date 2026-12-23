@@ -46,11 +46,12 @@ ip_of() { n=1; for v in $ALL; do [ "$v" = "$1" ] && echo 10.99.0.$n; n=$((n + 1)
 log "fabric: $ME port $P of $N, first pair $FIRST and $PARTNER"
 # known-bugs.txt: the cleanup work runs, or ran with ntb_transport unloaded; or
 # the workqueue code uses the work after the module's context was freed. Never
-# with a function of our driver where it happened, or no stack to tell by.
+# with a function of our driver where it happened or where the memory was
+# freed, or no stack to tell by.
 KNOWN='(Workqueue:|stack:)[^;]* ntb_transport_link_cleanup'
 KNOWN="$KNOWN|last unloaded: ntb_transport[^;]*;[^;]*Workqueue: [a-z_]+ 0xffffffff"
 KNOWN="$KNOWN|use-after-free in (assign_work|process_one_work|worker_thread|__mutex_[a-z_]+)\\+.* freed:[^;]* ntb_remove"
-[ "$ME" = "$FIRST" ] && printf '%s\t%s\t%s\n' "$KNOWN" '(stack|maybe):[^;]* _*qntb_|stack: ;' \
+[ "$ME" = "$FIRST" ] && printf '%s\t%s\t%s\n' "$KNOWN" '(stack|maybe|freed):[^;]* _*qntb_|stack: ;' \
     'the ntb_transport use-after-free at rmmod: its link cleanup work is queued again after it was cancelled (docs/UPSTREAM-NOTES.md, section 4; fixed by the v4 teardown series)' \
     > $SHARE/known-bugs.txt
 
