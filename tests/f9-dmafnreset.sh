@@ -79,6 +79,9 @@ windows
 barrier up
 if [ "$ME" = "$FIRST" ]; then
     insmod $SHARE/qntb_dmaload.ko dev=$(basename $DEV) || fail "qntb_dmaload"
+    # progress on the console: a slow run and a stuck one look alike otherwise
+    (while sleep 10; do echo "[$ME] progress: $(line fnreset)"; done) &
+    PROG=$!
     for k in reg bus; do
         n=240
         [ $k = reg ] && { [ $FAST = off ] && n=600 || n=100; }
@@ -88,6 +91,7 @@ if [ "$ME" = "$FIRST" ]; then
         ok $([ "$(field "$s" late)" = 0 ]; echo $?) "$k: copies written after the reset: $(field "$s" late)"
         ok $([ "$(field "$s" wrong)" = 0 ]; echo $?) "$k: copies with wrong data after a reset: $(field "$s" wrong)"
     done
+    kill $PROG
     # ntb_tool must not be removed with a window set (docs/UPSTREAM-NOTES.md, section 2)
     i=0; while [ $i -lt $NP ]; do echo 0 > $D/peer$i/mw_trans$(me_at $(port_of $i)); i=$((i + 1)); done
     rmmod qntb_dmaload && rmmod ntb_tool && rmmod ntb_hw_qntb || fail "rmmod after the resets"
