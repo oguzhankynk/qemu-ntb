@@ -211,9 +211,9 @@ meanwhile accepts connections and closes them at once.
 
 ## Liveness
 
-An end that has sent nothing for 500 ms sends `PING`. An end that has received nothing for
-2 seconds closes the connection and reports the peer as gone. A request
-that gets no answer in that time also closes the connection. An end whose
+An end that has sent nothing for 500 ms sends `PING`. An end that has
+received nothing for 2 seconds closes the connection and reports the peer as
+gone. A request that gets no answer in that time also closes the connection. An end whose
 request fails (no answer, or not sent) takes its link to that peer down at
 once, not only when the connection has ended.
 

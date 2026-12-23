@@ -873,8 +873,10 @@ Every peer has one **low** and one **high** window:
 
 Window o starts at offset `(o mod (N − 1)) · size` of its BAR. The BAR size is
 (N − 1) · size rounded up to a power of two. An access to the padding behind the
-last window, or one that crosses the end of a window, is dropped: a read returns
-all ones, and `BAD_ACCESS` is set.
+last window is dropped: a read returns all ones, and `BAD_ACCESS` is set. The
+same holds for an access that crosses the end of a window if it reaches the
+device in one piece. A platform may split it, and then each part is an access of
+its own. A driver makes no such access.
 
 At the target, window o lands in inbound slot `IN_MW[s][o]`, where s is the
 **sender's** pidx at the target. The window index is the same at both ends. The
@@ -906,8 +908,9 @@ not hold up a channel that uses another one.
 
 - There is one array of local spads. Every peer can write all of it.
 - `PEER_SPAD[k]` reaches the peer that `PEER_SEL` selects; §6.3 applies to that
-  peer. Software that uses `PEER_SPAD` from more than one context selects and
-  accesses under one lock.
+  peer. After an ignored write to `PEER_SEL` it still reaches the peer selected
+  before, so software checks the index first. Software that uses `PEER_SPAD` from
+  more than one context selects and accesses under one lock.
 - A `PEER_DB_SET` write rings **every peer whose link is up**. Clients divide
   the bits among the ports, so `db_count` is at least N (`MUST`). A bit meant
   for another port also becomes set in a receiver's `DB_STATUS`; it raises no
@@ -958,7 +961,8 @@ and 0x844 to 0x88F are reserved.
 §7.4 applies per peer: what counts is the `UP` of the peer that the operation
 is for. Whenever `DEV_STATUS.PEER_DROP` is set, the peer's bit in
 `PEER_DROP_MASK` is set too. The two are cleared separately. A message whose
-`DST` names no peer sets neither.
+`DST` names no peer sets neither. For the outcome of a message only `MSG_STS`
+counts: `PEER_DROP` need not be set when the connection ended before the answer.
 
 ### 14.8 Ordering, barrier and latency
 
@@ -996,7 +1000,9 @@ The outcome of a message sent before the reset is not reported after it.
 The window sizes, `spads`, `doorbells` and the number of message registers must
 be equal at all ports. A peer that differs is connected, but its bit in
 `MISMATCH_MASK` is set, `PEER[i].CFG` says what differs, and its link stays
-down; the other links are not affected. The other parameters are those of §11.
+down; the other links are not affected. N must be equal too: ports that disagree
+on it do not connect, and neither `PRESENT_MASK` nor `MISMATCH_MASK` shows the
+peer. The other parameters are those of §11.
 
 ### 14.11 Rules for the Linux driver
 
@@ -1011,7 +1017,8 @@ As §10, with these differences:
   a window that reaches i (§14.4).
 - `peer_spad_*` write `PEER_SEL` and access `PEER_SPAD` under one lock.
 - The `msg_*` operations and `peer_msg_write` are provided if
-  `FEATURES.MSG = 1`.
+  `FEATURES.MSG = 1`. On the `MSG` event the vector 0 handler calls
+  `ntb_msg_event()`; the client reads and clears `MSG_STS`.
 - If a peer's `LINK_GEN` says that its link was down since the last event, the
   driver reports this peer, and only this one, as down once before it reports
   the current state (§10.2).
