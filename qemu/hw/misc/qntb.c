@@ -1579,6 +1579,9 @@ static uint32_t qntb_peer_code(uint32_t code)
  * connection is dropped as above. Calls are made one after the other, so
  * a BAR access that needs k stalled peers can take k times the deadline.
  */
+/* set in the DMA threads (qntb_dma_thread) */
+static __thread bool qntb_in_dma_thread;
+
 static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
                            void *req, size_t rlen, const void *data,
                            size_t dlen, void *out, uint32_t olen,
@@ -1612,8 +1615,14 @@ static bool qntb_call_conn(QntbPeer *p, QntbConn *c, uint32_t type,
     }
     qemu_mutex_unlock(&s->resp_lock);
 
-    /* Most answers come within tens of microseconds: spin before sleeping. */
-    for (int64_t t0 = get_clock(); !qatomic_read(&w.done) &&
+    /*
+     * Most answers to a vCPU come within tens of microseconds: spin before
+     * sleeping. Not in a DMA thread: a chunk's answer takes longer, and up
+     * to one thread per channel spinning at once costs more CPU than it
+     * gains.
+     */
+    for (int64_t t0 = get_clock(); !qntb_in_dma_thread &&
+         !qatomic_read(&w.done) &&
          get_clock() - t0 < 50 * SCALE_US; ) {
         cpu_relax();
     }
@@ -4251,6 +4260,7 @@ static void *qntb_dma_thread(void *opaque)
     QntbState *s = c->s;
 
     rcu_register_thread();      /* qntb_ram_rw() uses RCU */
+    qntb_in_dma_thread = true;
     qemu_mutex_lock(&s->lock);
     while (!qatomic_read(&s->stopping)) {
         if (qntb_dma_runnable(c)) {
