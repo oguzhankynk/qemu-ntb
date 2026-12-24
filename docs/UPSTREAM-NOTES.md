@@ -106,7 +106,9 @@ kernel's own module reproduced the oops (reverse check, by hand).
 ## 3. QEMU: the vfio-user device does not block migration
 
 Status: **fixed in QEMU master** by a1fbdb9361f1 ("vfio-user: block
-migration", 2026-12-02, through the vfio pull request, Cc qemu-stable).
+migration", 2026-12-02, through the vfio pull request, Cc qemu-stable) and
+picked for the 11.1.5 stable release (2026-12-17). The versions below are the
+ones it was found in.
 Reported as https://gitlab.com/qemu-project/qemu/-/work_items/5002
 (2026-11-26, now closed); the maintainers agreed to a separate blocker until
 the migration series lands.
@@ -150,9 +152,10 @@ pass. The tests and results are on the `ntb-transport-teardown` branch
 
 ## 5. Linux: `ntb_transport` link does not come up after a late link cleanup
 
-Status: **RFC sent** 2026-12-06, "[RFC PATCH 0/3] NTB: ntb_transport: Lost
+Status: **v2 sent** 2026-12-10, "[PATCH v2 0/3] NTB: ntb_transport: Lost
 link-up after a late link cleanup" (search lore.kernel.org/ntb for the
-title). An older race than the series above: the link cleanup queued at
+title); it applies on top of the series in §4 and waits for review. The RFC
+of 2026-12-06 was withdrawn. An older race than the series above: the link cleanup queued at
 probe time can run after the peer's link-up, cancel or undo the link setup,
 or clear the scratchpads while the peer writes them; the link then stays
 down. Found with the qntb device; `t5-linkup-race` on the
@@ -164,8 +167,9 @@ the scratchpad handshake. Dave Jiang proposed another design, one link work
 that handles both link-down and link-up plus a periodic read-back of the
 VERSION scratchpad, posted a proof of concept, and showed that patch 1 of
 the RFC stops a side that missed a link-down from recovering (reproducible
-with the device property `drop-link-down=on` on one end). A v2 waits for the
-maintainers' choice. Dave's link timing properties (`link-dwell-ms`,
+with the device property `drop-link-down=on` on one end). v2 follows Dave's
+design: patches 1 and 2 are Dave's, patch 3 retries the setup a few times
+before it turns the periodic check off. Dave's link timing properties (`link-dwell-ms`,
 `event-lag-ms`, `state-lag-ms`, `drop-link-down`) are now part of the qntb
 device; see [The QEMU device](qemu-device.md).
 
@@ -198,3 +202,17 @@ nor a second one that comes after the read. `tests/p5-selftest.sh` checks
 both in its own MSI count: it fails if a wait takes over 300 ms, and it reads
 the count again 50 ms later. `scripts/mkinitramfs.sh` applies the patch to the copy
 of the script in the initramfs.
+
+## 7. Linux: `ntb_transport` frees a memory window that a reader still uses
+
+Status: **sent** 2026-12-24, "[PATCH] NTB: ntb_transport: Wait for
+remote_rx_info readers before freeing an MW" (search lore.kernel.org/ntb for
+the title), on top of the series in §4; waiting for review.
+
+**Cause.** If the link drops without the QP link-down message of the peer, the
+memory window can be freed while `ntb_netdev` still reads `remote_rx_info` in
+it. The patch protects the pointer with RCU.
+
+**Evidence.** With a test-only delay of 2 ms that widens the window, a KASAN
+kernel reported the use-after-free in the second round without the patch; with
+it, 20 rounds ran without a report, and the race came up in 18 of them.
