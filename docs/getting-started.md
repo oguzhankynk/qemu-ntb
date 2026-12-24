@@ -153,8 +153,8 @@ For an interactive two-VM demo with networking over the link, run
 
 More than two VMs can share one NTB, like the ports of an NTB switch. With
 `FABRIC=<dir>:<port>:<ports>` instead of a socket, `run-vm.sh` starts a VM with
-one port of such a fabric (QEMU device only). Fabric mode is newer than release
-1.2.0: build from source, or use a later release. For three VMs, in three terminals:
+one port of such a fabric (QEMU device only, release 1.3.0 or later). For three
+VMs, in three terminals:
 
 ```sh
 mkdir -p /tmp/ntb-fabric
