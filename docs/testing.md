@@ -15,6 +15,9 @@ The QEMU device has two memory window paths. The default run uses the fast
 one (`scripts/run-vm.sh` sets `fast-mw=on`); run the suite once more with
 `FAST_MW=off` to cover the message path.
 
+The pinned versions are QEMU 11.1.3 and Linux 7.3.6. The same sources also build
+with QEMU 11.2.0 and Linux 7.4, where the suite passes in both modes.
+
 ## Tests
 
 | Test | What it checks |
@@ -423,7 +426,7 @@ with another window layout.
 | `ntb_tool` | all operations, for every peer | `f1`, `f2` |
 | `ntb_pingpong` | works; each port pings the next | `f3` |
 | `ntb_msi` | works | `f4` |
-| `ntb_msi_test` | mixes up port number and peer index, so at port P the peer with index P never becomes ready; works once that is fixed | `f4` |
+| `ntb_msi_test` | mixes up port number and peer index, so at port P the peer with index P never becomes ready; works once that is fixed. On any number of ports it can also miss a peer when a doorbell bit is still set from an earlier client, for example after `ntb_netdev` was removed under traffic | `f4` |
 | `ntb_perf` | mixes up window indexes, so do not rely on it. With three or more ports a test can fail or write into the wrong VM's buffer; on a fabric of two ports the test from port 0 to port 1 does not start. In two-node mode, where every index is 0, it works (`p4-perf`). Without message registers it needs 3 scratchpads per port | `f5` |
 | `ntb_transport`, `ntb_netdev` | two ports only | `f7` |
 
