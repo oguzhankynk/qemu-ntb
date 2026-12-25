@@ -59,7 +59,7 @@ never modified; builds are out of tree.
 | libvfio-user | git `1380c47c14632afc180168f995e72470ad323aba` | GitHub `nutanix/libvfio-user`, commit pinned (no signed releases) |
 | meson | 1.12.1 | pip, in `third_party/tools/venv` |
 
-`scripts/fetch-sources.sh` downloads both, checks the sums above and
+`scripts/fetch-sources.sh` downloads QEMU and Linux, checks the sums above and
 unpacks QEMU to `third_party/src/qemu-11.1.3` and Linux to
 `third_party/src/linux-7.3.6`.
 
@@ -101,6 +101,12 @@ changed.
 #### For the `ntbd` prototype
 
 ```sh
+# meson and the libvfio-user source, which fetch-sources.sh does not get
+python3 -m venv $TP/tools/venv
+$TP/tools/venv/bin/pip install meson==1.12.1
+git clone https://github.com/nutanix/libvfio-user $TP/src/libvfio-user
+git -C $TP/src/libvfio-user checkout 1380c47c14632afc180168f995e72470ad323aba
+
 mkdir -p $TP/build/qemu && cd $TP/build/qemu
 ../../src/qemu-11.1.3/configure --prefix=$PWD/../../install \
     --target-list=x86_64-softmmu --enable-kvm --enable-slirp --disable-docs --disable-werror
