@@ -63,6 +63,7 @@ the QEMU device unless you cannot rebuild QEMU.
 
 ## Next steps
 
+- [What is an NTB?](what-is-ntb.md): the idea, for newcomers
 - [Getting started](getting-started.md): build and bring up a link
 - [The QEMU device](qemu-device.md): how to configure it
 - [Performance](performance.md): what to expect from each path
