@@ -1,3 +1,8 @@
+---
+title: "Testing NTB in QEMU: ntb_test, ntb_perf, ntb_netdev"
+description: "Run the qemu-ntb test suite in fresh VMs: the Linux ntb_test.sh selftest, ntb_perf, ntb_pingpong, ntb_netdev and fault-injection tests, no hardware needed."
+---
+
 # Testing
 
 ```sh

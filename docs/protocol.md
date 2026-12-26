@@ -1,3 +1,8 @@
+---
+title: "Link protocol between two virtual NTB devices"
+description: "The UNIX socket protocol between two qntb devices: handshake, messages, link state, mapped memory windows and ordering, for writing another implementation."
+---
+
 # Link protocol
 
 This is the protocol between two `qntb` devices (`qemu/hw/misc/qntb.c`). A

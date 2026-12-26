@@ -1,3 +1,8 @@
+---
+title: "Virtual PCIe NTB device specification"
+description: "What the guest sees of the qntb device: PCI identity, BAR layout, registers, doorbells, scratchpads, memory windows, link state and the DMA engine."
+---
+
 # qntb: virtual PCIe NTB device specification
 
 Version: **0.3 (draft)**; fabric mode (§14): **0.4 (draft)**

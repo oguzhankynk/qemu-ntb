@@ -1,3 +1,8 @@
+---
+title: "qntb: a PCIe NTB device for QEMU"
+description: "How to connect two to eight VMs with the qntb PCI device: command-line options, fast memory windows, link lifetime, migration and limitations."
+---
+
 # The QEMU device
 
 `qntb` is a PCI device built into QEMU. Each VM gets one function. Two

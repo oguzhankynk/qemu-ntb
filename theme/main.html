@@ -14,7 +14,7 @@
   {%- if page.is_homepage and config.extra.home_title %}
     {%- set title = config.extra.home_title %}
   {%- else %}
-    {%- set title = (page.title | striptags) ~ " - " ~ config.site_name %}
+    {%- set title = ((page.meta and page.meta.title) or page.title | striptags) ~ " - " ~ config.site_name %}
   {%- endif %}
   {%- if page.meta and page.meta.description %}
     {%- set description = page.meta.description %}

@@ -1,3 +1,8 @@
+---
+title: "NTB in QEMU and Linux: a survey of prior work"
+description: "Earlier attempts at NTB emulation, shared memory between VMs in QEMU, the Linux NTB subsystem and the register models of real NTB hardware."
+---
+
 # qemu-ntb: Survey of literature and prior work
 
 Date: 2026-11-24. Source versions checked: Linux mainline `7.4-rc4`

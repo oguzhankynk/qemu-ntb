@@ -1,3 +1,8 @@
+---
+title: "Linux NTB and QEMU bugs: upstream notes"
+description: "Bugs found in Linux ntb_tool, ntb_transport and ntb_test.sh and in QEMU vfio-user while testing a virtual NTB, with causes, fixes and upstream status."
+---
+
 # Upstream notes
 
 Problems found in this project that are candidates for reporting to upstream

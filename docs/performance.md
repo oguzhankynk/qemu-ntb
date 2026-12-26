@@ -1,3 +1,8 @@
+---
+title: "NTB performance in QEMU: CPU and DMA paths"
+description: "Measured throughput of a virtual NTB: ntb_perf and ntb_netdev over mapped memory windows, over messages and with the DMA engine, and which path to use."
+---
+
 # Performance
 
 How fast each path is, measured with the test suite. The numbers show
